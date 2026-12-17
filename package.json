@@ -59,6 +59,8 @@
     "sdkAbiRange": "^2",
     "requestedHostPorts": [],
     "dependencies": [],
-    "consumes": []
+    "consumes": [],
+    "mcpPrimitivePrefixes": ["google_oauth_"],
+    "connectionConfigurationOnly": true
   }
 }
