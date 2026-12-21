@@ -62,6 +62,7 @@
     "consumes": [],
     "mcpPrimitivePrefixes": ["google_oauth_"],
     "connectionConfigurationOnly": true,
-    "uiSurface": "bundled-react"
+    "uiSurface": "bundled-react",
+    "connectionKeys": ["googleOAuth"]
   }
 }
