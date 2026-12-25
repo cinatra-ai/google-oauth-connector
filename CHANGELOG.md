@@ -34,6 +34,7 @@ project's merged pull request and release-tag history.
 
 ## Unreleased
 
+- Changed: `cinatra/logo.svg` is now the current multi-colour Google mark.
 - docs(readme): expand README to the org standard (#24) (#25)
 - ci(ui-gate): ramp raw-JSX block to error (#26)
 - ci: adopt source-leak-gate (#27)
