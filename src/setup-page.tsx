@@ -18,6 +18,7 @@ import { ConnectorSetupPage } from "@cinatra-ai/sdk-ui/connector-setup-page";
 import { Tabs, TabsContent, TabsListRow, TabsTrigger } from "@cinatra-ai/sdk-ui/tabs";
 import type { ExtensionHostContext } from "@cinatra-ai/sdk-extensions";
 import { getGoogleOAuthDeps } from "./deps";
+import type { GoogleOAuthSettings } from "./lib/google-oauth-client";
 import { ExternalLink } from "./ui/external-link";
 import { GoogleOAuthSettingsForm } from "./settings-form";
 
@@ -33,7 +34,13 @@ export default async function GoogleOAuthConnectorSetupPage({ ctx }: ConnectorSe
   // never an empty form.
   const connection = getGoogleOAuthDeps();
 
-  const [settings, status] = await Promise.all([connection.getSettings(), connection.getStatus()]);
+  // The page opens in every state of the connection service, or a first client
+  // could not be saved. A client that cannot be read leaves the fields empty; the
+  // status says why.
+  const [settings, status] = await Promise.all([
+    connection.getSettings().catch((): GoogleOAuthSettings => ({})),
+    connection.getStatus(),
+  ]);
   const nangoCallbackUri = connection.getOAuthCallbackUrl();
   // App base URL comes from the host through the ambient `ctx.runtime` port —
   // extension code must not read `process.env` directly (host/extension

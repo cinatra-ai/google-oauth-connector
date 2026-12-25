@@ -6,8 +6,18 @@
 // every member looks its host service up when it is called.
 //
 // Stored rows, in the host's connector configuration:
-//   google_oauth             client id, client secret, redirect address
-//   google_oauth_nango_sync  the last failed copy to the connection service
+//   google_oauth             client id, client secret, redirect address, and the
+//                            revision of the save that wrote them
+//   google_oauth_nango_sync  the copy to the connection service, while it is
+//                            pending or after it failed; no row once confirmed
+//
+// Which client counts:
+//   no copy row     the service's client; the stored one while the service is
+//                   not active, cannot be read or holds none
+//   pending/failed  the stored client, until the service is seen to hold it
+// The status is "incomplete" with the cause in every state in which the service
+// is not known to hold the client. Access tokens come from the saved connection
+// in the service and do not depend on these rows.
 
 import type {
   ExtensionHostContext,
@@ -32,18 +42,23 @@ export type GoogleOAuthStatus = {
   detail?: string;
 };
 
+/** The stored row. Every save writes a revision of its own. */
+type StoredClient = GoogleOAuthSettings & { revision?: string };
+
 type AccessTokenOptions = { userId?: string; connectorKey?: string };
 
 /**
- * The outcome of the last failed copy to the connection service. It has a row
- * of its own, so recording a failure never rewrites the credentials and can
- * never lose those of a save that ran at the same time. It holds a classified
- * code, never text of the provider, because such text can echo a credential.
+ * The stored client is not confirmed in the connection service. The marker has a
+ * row of its own, so recording a failure never rewrites the credentials. It
+ * holds a classified code, never text of the provider, because such text can
+ * echo a credential.
  *
- * It is a hint: the status believes it only while the connection service really
- * does not hold the stored client, so a marker left behind is harmless.
+ * It counts only until the service is seen to hold the stored client, so a
+ * marker left behind is harmless.
  */
-type SyncMarker = { status: "failed"; code: NangoSyncFailureCode; at: string };
+type SyncMarker =
+  | { status: "pending"; at: string }
+  | { status: "failed"; code: NangoSyncFailureCode; at: string };
 
 const GOOGLE_SCOPES = [
   "https://www.googleapis.com/auth/gmail.send",
@@ -61,6 +76,7 @@ export type NangoSyncFailureCode =
   | "service-unavailable"
   | "request-rejected"
   | "service-not-configured"
+  | "service-not-active"
   | "mirror-not-confirmed"
   | "unknown";
 
@@ -155,6 +171,9 @@ export function describeNangoSyncFailure(
       "This instance has no connection service (Nango) configured, so there was nowhere to store the " +
       "Google OAuth client. Set NANGO_SECRET_KEY to the secret key of your Nango environment (and " +
       "NANGO_SERVER_URL if you run your own Nango server).",
+    "service-not-active":
+      "The connection service (Nango) is not active on this instance, so the Google OAuth client " +
+      "could not be stored there. Activate the Nango connector.",
     "mirror-not-confirmed":
       "The connection service (Nango) accepted the request but does not report the saved Google OAuth " +
       "client, so the client cannot be confirmed as stored. Check the Nango server logs and the " +
@@ -168,33 +187,52 @@ export function describeNangoSyncFailure(
   }`;
 }
 
+type HeldClient = { clientId?: string; clientSecret?: string };
+
+type CompleteClient = { clientId: string; clientSecret: string };
+
+function isComplete<T extends HeldClient>(client: T): client is T & CompleteClient {
+  return Boolean(client.clientId && client.clientSecret);
+}
+
+const COPY_PENDING_DETAIL =
+  "Your Google OAuth client ID and secret are saved on this instance and are being stored in the " +
+  "connection service (Nango). If this message stays, save again.";
+
+const SERVICE_UNREADABLE_DETAIL =
+  "The connection service (Nango) could not be read, so its Google OAuth client cannot be checked. " +
+  "Check that the Nango server is running and that this instance uses its secret key.";
+
 /**
  * Does the connection service hold the client that is stored here? The
  * comparison takes the stored row, never the resolved settings: those prefer
  * the connection service, so it would be compared with itself.
  *
- * The secret counts only when the connection service returns one. Where it did
- * not, a failed change of the secret alone would read as confirmed; the
- * alternative is a failure message after every save.
+ * A service that names no secret confirms nothing: a failed change of the
+ * secret alone would read as confirmed.
  */
 function serviceHoldsStoredClient(
   stored: GoogleOAuthSettings,
-  held: { clientId?: string; clientSecret?: string } | null | undefined,
+  held: HeldClient | null | undefined,
 ): boolean {
-  if (!stored.clientId || !held?.clientId) return false;
-  if (held.clientId !== stored.clientId) return false;
-  return held.clientSecret === undefined ? true : held.clientSecret === stored.clientSecret;
+  return isComplete(stored) && held?.clientId === stored.clientId && held?.clientSecret === stored.clientSecret;
 }
 
-/** Logs the code, the HTTP status and the error class. Never the message: it
- * can be text of the provider's response, with a credential in it. */
+/** The error classes a log line may name. */
+const LOGGED_ERROR_CLASSES = new Set(["AbortError", "AxiosError", "Error", "TimeoutError", "TypeError"]);
+
+/** Logs the code, the HTTP status and the error class. Never the message, and
+ * never a class that is not listed: both are writable, so both can be text of
+ * the provider's response, with a credential in it. */
 function logSyncFailure(error: unknown, code: NangoSyncFailureCode): void {
   const status = readHttpStatus(error);
+  const name = error instanceof Error ? error.name : typeof error;
+  const errorClass = !(error instanceof Error) || LOGGED_ERROR_CLASSES.has(name) ? name : "other";
   console.warn(
     "[google-oauth-connector] the Google OAuth client was saved locally, but the " +
       `connection-service (Nango) sync did not complete: code=${code}` +
       (status === null ? "" : ` httpStatus=${status}`) +
-      ` errorClass=${error instanceof Error ? error.name : typeof error}`,
+      ` errorClass=${errorClass}`,
   );
 }
 
@@ -219,57 +257,84 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
     return surface;
   }
 
-  const readStored = (): GoogleOAuthSettings => config().read<GoogleOAuthSettings>(SETTINGS_KEY, {});
+  const readStored = (): StoredClient => config().read<StoredClient>(SETTINGS_KEY, {});
+  const readMarker = () => config().read<SyncMarker | null>(SYNC_MARKER_KEY, null);
+  const now = () => new Date().toISOString();
 
-  function readMarker(): SyncMarker | null {
-    const marker = config().read<SyncMarker | null>(SYNC_MARKER_KEY, null);
-    return marker?.status === "failed" ? marker : null;
+  function writeMarker(marker: SyncMarker | null): void {
+    if (marker) config().write(SYNC_MARKER_KEY, marker);
+    else config().delete(SYNC_MARKER_KEY);
   }
 
-  /** The settings, and the inputs the status needs, in one read of the service. */
-  async function resolveSettings() {
-    // Without the connection service the stored row answers.
+  const redirectUriOf = (stored: StoredClient) =>
+    stored.redirectUri ?? nangoOrNull()?.getNangoOAuthCallbackUrl();
+
+  /** What the connection service holds. It never throws. */
+  async function readService(): Promise<{ state: "read" | "inactive" | "unreadable"; held: HeldClient | null }> {
     const service = nangoOrNull();
-    const held = service
-      ? await service.getNangoOAuth2IntegrationCredentials(service.providerConfigKeys.googleOAuth)
-      : null;
-    const stored = readStored();
-    const marker = readMarker();
-
-    // A recorded failure that the live state does not contradict: the last save
-    // never reached the service, which still holds the previous client.
-    const serviceIsStale = Boolean(marker) && !serviceHoldsStoredClient(stored, held);
-
-    const settings: GoogleOAuthSettings = {
-      // The service is the source; the stored row stands in for it. While the
-      // service is stale the stored row wins: otherwise the form would show the
-      // previous client id, and saving again with a blank secret would put the
-      // previous secret back.
-      clientId: serviceIsStale ? stored.clientId : (held?.clientId ?? stored.clientId),
-      clientSecret: serviceIsStale ? stored.clientSecret : (held?.clientSecret ?? stored.clientSecret),
-      redirectUri: stored.redirectUri ?? service?.getNangoOAuthCallbackUrl(),
-    };
-    return { settings, marker, serviceIsStale };
+    if (!service) return { state: "inactive", held: null };
+    try {
+      const held = await service.getNangoOAuth2IntegrationCredentials(service.providerConfigKeys.googleOAuth);
+      return { state: "read", held };
+    } catch {
+      return { state: "unreadable", held: null };
+    }
   }
 
+  /** The client that counts, and why. See the table at the top. */
+  async function resolveClient() {
+    let service: Awaited<ReturnType<typeof readService>>;
+    let stored = readStored();
+    let revision: string | undefined;
+    do {
+      // Again when a save landed meanwhile: the answer is then the one before it.
+      revision = stored.revision;
+      service = await readService();
+      stored = readStored();
+    } while (stored.revision !== revision);
+
+    const marker = readMarker();
+    const unconfirmed = marker && !serviceHoldsStoredClient(stored, service.held) ? marker : null;
+    const { clientId, clientSecret } =
+      !unconfirmed && service.held && isComplete(service.held) ? service.held : stored;
+    const settings: GoogleOAuthSettings = { clientId, clientSecret, redirectUri: redirectUriOf(stored) };
+    return { settings, unconfirmed, serviceState: service.state };
+  }
+
+  /** Rejects when neither the service nor the stored row can tell the client:
+   * "none" would be a guess. */
   async function getSettings(): Promise<GoogleOAuthSettings> {
-    return (await resolveSettings()).settings;
+    const { settings, serviceState } = await resolveClient();
+    if (serviceState === "unreadable" && !isComplete(settings)) {
+      throw new Error(`${PACKAGE_NAME}: the connection service could not be read.`);
+    }
+    return settings;
   }
 
   async function getStatus(): Promise<GoogleOAuthStatus> {
-    const { settings, marker, serviceIsStale } = await resolveSettings();
+    const { settings, unconfirmed, serviceState } = await resolveClient();
     // The connection of the instance only, never a person's own.
-    const savedConnection = nango().getPrimarySavedNangoConnection(CONNECTION_KEY, { scope: "app" });
+    const savedConnection = nangoOrNull()?.getPrimarySavedNangoConnection(CONNECTION_KEY, { scope: "app" });
+    const hasConnectedAccount = Boolean(savedConnection);
+    const incomplete = (detail: string): GoogleOAuthStatus => ({
+      status: "incomplete",
+      accountEmail: savedConnection?.email,
+      detail,
+    });
 
     // Before every "connected": an instance with a connected account whose new
     // client did not reach the service must say so. A stale marker is ignored
     // here, not removed; the next successful save removes it.
-    if (marker && serviceIsStale) {
-      return {
-        status: "incomplete",
-        accountEmail: savedConnection?.email,
-        detail: describeNangoSyncFailure(marker.code, { hasConnectedAccount: Boolean(savedConnection) }),
-      };
+    if (unconfirmed) {
+      return incomplete(
+        unconfirmed.status === "pending"
+          ? COPY_PENDING_DETAIL
+          : describeNangoSyncFailure(unconfirmed.code, { hasConnectedAccount }),
+      );
+    }
+    if (serviceState === "unreadable") return incomplete(SERVICE_UNREADABLE_DETAIL);
+    if (serviceState === "inactive" && isComplete(settings)) {
+      return incomplete(describeNangoSyncFailure("service-not-active"));
     }
     if (savedConnection) {
       return {
@@ -278,25 +343,22 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
         detail: `Connected${savedConnection.displayName ? ` as ${savedConnection.displayName}` : ""}.`,
       };
     }
-    if (settings.clientId && settings.clientSecret) {
+    if (isComplete(settings)) {
       return { status: "connected", detail: "Google OAuth is configured for Cinatra." };
     }
     if (settings.clientId || settings.clientSecret || settings.redirectUri) {
-      return {
-        status: "incomplete",
-        detail:
-          "Save the Google OAuth client values and connect a Google account to enable Gmail and Calendar access.",
-      };
+      return incomplete(
+        "Save the Google OAuth client values and connect a Google account to enable Gmail and Calendar access.",
+      );
     }
     return { status: "not_connected" };
   }
 
   /** Copies the client to the connection service. Returns the failure code, or
    * null when the service is confirmed to hold the client. */
-  async function mirrorClient(settings: GoogleOAuthSettings): Promise<NangoSyncFailureCode | null> {
-    if (!settings.clientId || !settings.clientSecret) return null;
+  async function mirrorClient(settings: CompleteClient): Promise<NangoSyncFailureCode | null> {
     const service = nangoOrNull();
-    if (!service) return "service-not-configured";
+    if (!service) return "service-not-active";
     try {
       const outcome = await service.ensureNangoIntegration({
         provider: "google",
@@ -323,46 +385,61 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
   }
 
   /**
-   * Records the outcome of a copy, but only while the stored row is still the
-   * one this save wrote. The copy is asynchronous: an older save that ends late
-   * must not remove the failure of a newer one, or a blank secret saved after
-   * that would put the older client back.
+   * Copies the stored client until the newest one is in the service, and records
+   * the outcome for that one only. An older copy can arrive after a newer one,
+   * from another process of the application; the newest is then copied again, or
+   * a blank secret saved later would put the older client back.
    */
-  function recordMirrorOutcome(attempt: GoogleOAuthSettings, failureCode: NangoSyncFailureCode | null): void {
-    const current = readStored();
-    if (
-      current.clientId !== attempt.clientId ||
-      current.clientSecret !== attempt.clientSecret ||
-      current.redirectUri !== attempt.redirectUri
-    ) {
-      return;
-    }
-    if (failureCode) {
-      config().write(SYNC_MARKER_KEY, {
-        status: "failed",
-        code: failureCode,
-        at: new Date().toISOString(),
-      } satisfies SyncMarker);
-    } else {
-      config().delete(SYNC_MARKER_KEY);
+  async function copyNewestClient(): Promise<void> {
+    // Not pending: the copy of another save took this client along.
+    while (readMarker()?.status === "pending") {
+      const attempt = readStored();
+      if (!isComplete(attempt)) return writeMarker(null);
+      const code = await mirrorClient(attempt);
+      if (readStored().revision === attempt.revision) {
+        writeMarker(code ? { status: "failed", code, at: now() } : null);
+        return;
+      }
+      writeMarker({ status: "pending", at: now() });
     }
   }
 
+  /** One copy at a time, so that the copies of this process keep their order. */
+  let copies: Promise<void> = Promise.resolve();
+  function queueCopy(): Promise<void> {
+    copies = copies.then(copyNewestClient).catch((error) => {
+      // The marker stays pending, so the stored client keeps counting.
+      logSyncFailure(error, "unknown");
+    });
+    return copies;
+  }
+
   /**
-   * Saves the client. A blank value keeps the saved one. The values are stored
-   * first and copied to the connection service after that, so a service that
-   * fails never costs the person what they typed. A failed copy does not throw:
-   * the save has landed, and the status says what is missing.
+   * Saves the client. A blank value keeps the one the page shows. The values are
+   * stored first and copied to the connection service after that, so a service
+   * that fails never costs the person what they typed. A failed copy does not
+   * throw: the save has landed, and the status says what is missing.
    */
   async function saveSettings(input: GoogleOAuthSettings): Promise<GoogleOAuthSettings> {
-    const current = await getSettings();
+    const clientId = input.clientId?.trim();
+    const clientSecret = input.clientSecret?.trim();
+    // Both values given: nothing has to be read from the service first.
+    const kept = clientId && clientSecret ? null : await getSettings();
     const next: GoogleOAuthSettings = {
-      redirectUri: input.redirectUri?.trim() || current.redirectUri,
-      clientId: input.clientId?.trim() || current.clientId,
-      clientSecret: input.clientSecret?.trim() || current.clientSecret,
+      redirectUri: input.redirectUri?.trim() || redirectUriOf(readStored()),
+      clientId: clientId || kept?.clientId,
+      clientSecret: clientSecret || kept?.clientSecret,
     };
-    config().write(SETTINGS_KEY, next);
-    recordMirrorOutcome(next, await mirrorClient(next));
+    // The marker goes first: a new client without one would count as confirmed.
+    const previous = readMarker();
+    writeMarker(isComplete(next) ? { status: "pending", at: now() } : null);
+    try {
+      config().write(SETTINGS_KEY, { ...next, revision: crypto.randomUUID() } satisfies StoredClient);
+    } catch (error) {
+      writeMarker(previous);
+      throw error;
+    }
+    await queueCopy();
     return next;
   }
 
@@ -458,7 +535,8 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
     getSettings,
     getStatus,
     saveSettings,
-    getOAuthCallbackUrl: () => nango().getNangoOAuthCallbackUrl(),
+    /** Undefined while the connection service is not active. */
+    getOAuthCallbackUrl: () => nangoOrNull()?.getNangoOAuthCallbackUrl(),
     refreshAccessTokenIfNeeded,
     apiFetch,
     readConfigurationPresence,

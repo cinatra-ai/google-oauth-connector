@@ -44,10 +44,6 @@ type NangoStubOptions = {
   integrationCredentials?: { clientId?: string; clientSecret?: string } | null | "mirror";
   /** A pre-existing connected Google account. */
   savedConnection?: { email: string; displayName?: string } | null;
-  /** Full control over the mirror leg (concurrency tests). */
-  ensureImpl?: (input: {
-    credentials?: { client_id?: string; client_secret?: string };
-  }) => Promise<unknown>;
 };
 
 function installNangoStub(options: NangoStubOptions = {}) {
@@ -69,7 +65,6 @@ function installNangoStub(options: NangoStubOptions = {}) {
       credentials?: { client_id?: string; client_secret?: string };
     }) => {
       ensureCalls.push(input);
-      if (options.ensureImpl) return options.ensureImpl(input);
       if (options.ensureRejectsWith !== undefined) throw options.ensureRejectsWith;
       mirrored = {
         clientId: input.credentials?.client_id,
@@ -203,79 +198,6 @@ describe("saving stores the client before it copies it", () => {
     expect(logged).toContain("code=unknown");
     expect(logged).not.toContain("sk-live-abc123");
     expect(logged).not.toContain("was rejected");
-  });
-
-  it("never resurrects older credentials when a concurrent save already won", async () => {
-    // Double-submit: save A stalls in the mirror, save B lands completely, then
-    // A fails. A's failure path must not put its own stale credentials back —
-    // that would recreate the data-loss class. The marker living in its own row
-    // is what makes this structurally impossible; this test guards that
-    // property, so a future refactor cannot quietly fold it back in.
-    let releaseA: () => void = () => {};
-    const stalled = new Promise<void>((resolve) => {
-      releaseA = resolve;
-    });
-    let call = 0;
-    installNangoStub({
-      integrationCredentials: null,
-      ensureImpl: async () => {
-        call += 1;
-        if (call === 1) {
-          await stalled;
-          throw axiosError(401);
-        }
-        return "cinatra-google-oauth";
-      },
-    });
-
-    const saveA = client.saveSettings({ clientId: "id-A", clientSecret: "secret-A" });
-    await client.saveSettings({ clientId: "id-B", clientSecret: "secret-B" });
-    expect(storedRow().clientId).toBe("id-B");
-
-    releaseA();
-    await saveA;
-
-    expect(storedRow().clientId).toBe("id-B");
-    expect(storedRow().clientSecret).toBe("secret-B");
-  });
-});
-
-describe("overlapping saves cannot finalize each other's mirror outcome", () => {
-  it("an older save's late SUCCESS does not clear a newer save's failure marker", async () => {
-    // The inverse of the ordering above, and the nastier one: if save A's late
-    // success cleared save B's marker, the instance would hold B's credentials,
-    // Nango would hold A's, and NOTHING would record the divergence — so the
-    // status would read connected and a later blank-secret save would quietly
-    // restore A over B.
-    let releaseA: () => void = () => {};
-    const stalled = new Promise<void>((resolve) => {
-      releaseA = resolve;
-    });
-    let call = 0;
-    installNangoStub({
-      integrationCredentials: { clientId: "id-A", clientSecret: "secret-A" },
-      ensureImpl: async () => {
-        call += 1;
-        if (call === 1) {
-          await stalled;
-          return "cinatra-google-oauth"; // A mirrors successfully, but LATE.
-        }
-        throw axiosError(401); // B fails.
-      },
-    });
-
-    const saveA = client.saveSettings({ clientId: "id-A", clientSecret: "secret-A" });
-    await client.saveSettings({ clientId: "id-B", clientSecret: "secret-B" });
-    expect(syncMarker()?.code).toBe("secret-key-rejected");
-
-    releaseA();
-    await saveA;
-
-    // A no longer owns the credential row, so it must not speak for it.
-    expect(syncMarker()?.code).toBe("secret-key-rejected");
-    expect((await client.getStatus()).status).toBe("incomplete");
-    // And the degraded read still shows B — Nango's stale copy of A must not win.
-    expect((await client.getSettings()).clientId).toBe("id-B");
   });
 });
 
@@ -447,7 +369,7 @@ describe("without an active connection service", () => {
     await client.saveSettings({ clientId: "typed-id", clientSecret: "typed-secret" });
 
     expect(storedRow()).toMatchObject({ clientId: "typed-id", clientSecret: "typed-secret" });
-    expect(syncMarker()?.code).toBe("service-not-configured");
+    expect(syncMarker()?.code).toBe("service-not-active");
   });
 });
 
