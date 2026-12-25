@@ -1,7 +1,10 @@
-// One test per state of the stored client and its copy in the connection service,
-// and what the setup page, the save, the status and the sign-in do in it. The real
-// connection, the real save action and the real log line are used; only the host,
-// the connection service and the drawn components are stand-ins.
+// What the setup page, the save, the status and the sign-in do in each state of
+// the stored client and its copy in the connection service. The stored client is
+// the only one that counts; the service is written, and read for the status only.
+//
+// The real connection, the real save action and the real log line are used. The
+// host keeps a row for 10 seconds per process, and the connection service answers
+// "nothing" when a read fails, both as in the application.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SignInClientProvider } from "@cinatra-ai/sdk-extensions";
@@ -18,8 +21,7 @@ vi.mock("@cinatra-ai/sdk-ui/tabs", () => ({
 vi.mock("../settings-form", () => ({ GoogleOAuthSettingsForm: "form" }));
 
 import { saveGoogleOAuthConnectionAction } from "../actions";
-import { getGoogleOAuthDeps } from "../deps";
-import type { GoogleOAuthClient } from "../lib/google-oauth-client";
+import { createGoogleOAuthClient } from "../lib/google-oauth-client";
 import { register } from "../register";
 import GoogleOAuthConnectorSetupPage from "../setup-page";
 import { createHost } from "./fixtures/host";
@@ -56,9 +58,11 @@ function take({ credentials }: EnsureInput) {
   held = { clientId: credentials.client_id, clientSecret: credentials.client_secret };
 }
 
-const unreadable = {
-  getNangoOAuth2IntegrationCredentials: async () => {
-    throw new Error("connect ECONNREFUSED");
+/** As the service behaves when it is down: a read answers "nothing", a copy throws. */
+const isDown = {
+  getNangoOAuth2IntegrationCredentials: async () => null,
+  ensureNangoIntegration: async () => {
+    throw Object.assign(new Error("connect"), { code: "ECONNREFUSED" });
   },
 };
 
@@ -70,7 +74,6 @@ const refusesTheCopy = {
 
 const stored = () => host.rows.get("google_oauth") as Client | undefined;
 const marker = () => host.rows.get("google_oauth_nango_sync") as { status: string; code?: string } | undefined;
-const failed = () => host.rows.set("google_oauth_nango_sync", { status: "failed", code: "unreachable", at: "" });
 
 /** What the setup page hands to its form. */
 async function page() {
@@ -104,7 +107,6 @@ function save(client: Client) {
 
 const signInClient = () =>
   (host.providers.get("sign-in-client")?.impl as SignInClientProvider).readClient();
-const token = () => (getGoogleOAuthDeps() as GoogleOAuthClient).refreshAccessTokenIfNeeded();
 
 beforeEach(() => {
   host = createHost();
@@ -114,100 +116,111 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
 describe("nothing is stored", () => {
-  it("service not active: the page opens, and the first save lands as incomplete", async () => {
+  it("service not active: the page opens empty, and the first save lands as incomplete", async () => {
     expect(await page()).toMatchObject({ clientSecretSet: false, status: "not_connected", callback: undefined });
-    await expect(token()).rejects.toThrow("not available");
+    expect(await signInClient()).toBeNull();
 
     expect(await save(NEW)).toEqual({ status: "incomplete" });
 
     expect(stored()).toMatchObject(NEW);
-    expect(await page()).toMatchObject({ clientId: "id-new", clientSecretSet: true, status: "incomplete" });
-    expect((await page()).detail).toContain("Activate the Nango connector");
+    expect(marker()).toMatchObject({ status: "failed", code: "service-not-active" });
     expect(await signInClient()).toEqual(NEW);
   });
 
-  it("service unreadable: the page opens and says so, and both new values are saved", async () => {
-    serviceIsActive({ ...unreadable, ...refusesTheCopy });
+  it("service down: the page opens empty, and the first save lands as incomplete, with the cause", async () => {
+    serviceIsActive(isDown);
     expect(await page()).toMatchObject({ clientSecretSet: false, status: "incomplete", callback: CALLBACK });
-    expect((await page()).detail).toContain("could not be read");
-    // "None" would be a guess.
-    await expect(signInClient()).rejects.toThrow("could not be read");
 
     expect(await save(NEW)).toEqual({ status: "incomplete" });
 
     expect(stored()).toMatchObject(NEW);
-    expect(marker()).toMatchObject({ status: "failed", code: "secret-key-rejected" });
+    expect((await page()).detail).toContain("could not be reached");
+    expect(await signInClient()).toEqual(NEW);
   });
 
-  it("service unreadable: half a client is refused, and nothing is stored", async () => {
-    serviceIsActive(unreadable);
-
-    await expect(save({ clientId: "id-new" })).rejects.toThrow("Unable to save");
-
-    expect(stored()).toBeUndefined();
-    expect(marker()).toBeUndefined();
-  });
-});
-
-describe("the copy is confirmed", () => {
-  beforeEach(() => host.rows.set("google_oauth", OLD));
-
-  it("the service holds the stored client: connected", async () => {
+  it("the service holds a client: it does not count, and it is not stored", async () => {
+    held = OLD;
     serviceIsActive();
-    expect(await save(NEW)).toEqual({ status: "connected" });
-
-    expect(marker()).toBeUndefined();
-    expect(held).toEqual(NEW);
-    expect(await page()).toMatchObject({ clientId: "id-new", status: "connected" });
-  });
-
-  it("the client was changed in the service: the service counts, also for a blank secret", async () => {
-    held = NEW;
-    serviceIsActive();
-    expect(await page()).toMatchObject({ clientId: "id-new", status: "connected" });
+    expect(await page()).toMatchObject({ clientId: undefined, clientSecretSet: false, status: "incomplete" });
+    expect(await signInClient()).toBeNull();
 
     await save({ clientId: "id-new" });
 
-    expect(stored()).toMatchObject(NEW);
+    expect(stored()?.clientId).toBe("id-new");
+    expect(stored()?.clientSecret).toBeUndefined();
+    expect(held).toEqual(OLD);
+  });
+});
+
+describe("a client is stored", () => {
+  beforeEach(() => host.rows.set("google_oauth", NEW));
+
+  it("the service holds exactly that client: connected, also after a failed copy", async () => {
+    host.rows.set("google_oauth_nango_sync", { status: "failed", code: "unreachable", at: "" });
+    held = NEW;
+    serviceIsActive();
+
+    expect(await page()).toMatchObject({ clientId: "id-new", clientSecretSet: true, status: "connected" });
+    expect(await signInClient()).toEqual(NEW);
   });
 
   it.each([
-    ["not active", () => {}],
-    ["unreadable", () => serviceIsActive(unreadable)],
-  ])("service %s: the stored client stands in, and the status is incomplete", async (_name, arrange) => {
+    ["is not active", () => {}, "is not active"],
+    ["is down", () => serviceIsActive(isDown), "does not report the saved"],
+    ["holds nothing", () => serviceIsActive(), "does not report the saved"],
+    ["holds another id", () => ((held = { ...NEW, clientId: "id-old" }), serviceIsActive()), "does not report the saved"],
+    ["holds another secret", () => ((held = { ...NEW, clientSecret: "secret-old" }), serviceIsActive()), "does not report the saved"],
+    ["names no secret", () => ((held = { clientId: "id-new" }), serviceIsActive()), "does not report the saved"],
+    [
+      "throws",
+      () =>
+        serviceIsActive({
+          getNangoOAuth2IntegrationCredentials: async () => {
+            throw new Error("connect ECONNREFUSED");
+          },
+        }),
+      "could not be read",
+    ],
+  ])("the service %s: the stored client counts, and the status is incomplete", async (_name, arrange, detail) => {
     arrange();
-    expect(await page()).toMatchObject({ clientId: "id-old", clientSecretSet: true, status: "incomplete" });
-    expect(await signInClient()).toEqual(OLD);
-  });
-});
 
-describe("the copy failed", () => {
-  it("the service holds the previous client: the stored one counts, also for a blank secret", async () => {
-    held = OLD;
-    serviceIsActive(refusesTheCopy);
-
-    expect(await save(NEW)).toEqual({ status: "incomplete" });
-    expect(await page()).toMatchObject({ clientId: "id-new", status: "incomplete" });
+    const shown = await page();
+    expect(shown).toMatchObject({ clientId: "id-new", clientSecretSet: true, status: "incomplete" });
+    expect(shown.detail).toContain(detail);
     expect(await signInClient()).toEqual(NEW);
+  });
 
-    await save({ clientId: "id-new" });
+  it("the service holds an older client: a blank secret keeps the stored one and copies it", async () => {
+    held = OLD;
+    serviceIsActive();
+
+    expect(await save({ clientId: "id-new" })).toEqual({ status: "connected" });
+
     expect(stored()).toMatchObject(NEW);
+    expect(held).toEqual(NEW);
   });
 
-  it("only the secret changed, and the service names no secret: still failed", async () => {
-    held = { clientId: "id-old" };
+  it("the copy is refused: the new client counts, and saving again copies it", async () => {
+    held = NEW;
     serviceIsActive(refusesTheCopy);
+    const NEWER = { clientId: "id-new", clientSecret: "secret-newer" };
 
-    expect(await save({ clientId: "id-old", clientSecret: "secret-new" })).toEqual({ status: "incomplete" });
+    expect(await save(NEWER)).toEqual({ status: "incomplete" });
+    expect((await page()).detail).toContain("rejected this instance's API secret key");
+    expect(await signInClient()).toEqual(NEWER);
 
-    expect(await signInClient()).toEqual({ clientId: "id-old", clientSecret: "secret-new" });
+    serviceIsActive();
+    expect(await save({ clientId: "id-new" })).toEqual({ status: "connected" });
+    expect(held).toEqual(NEWER);
+    expect(marker()).toBeUndefined();
   });
 
-  it("the call succeeds, but the service names no secret: not confirmed", async () => {
+  it("the copy is accepted, but the service names no secret: not confirmed", async () => {
     serviceIsActive({
       ensureNangoIntegration: async () => "google-oauth",
       getNangoOAuth2IntegrationCredentials: async () => ({ clientId: "id-new" }),
@@ -217,69 +230,61 @@ describe("the copy failed", () => {
     expect(marker()).toMatchObject({ code: "mirror-not-confirmed" });
   });
 
-  it("the service holds the stored client by now: connected", async () => {
-    host.rows.set("google_oauth", NEW);
-    failed();
+  it("the rows cannot be written: the save fails, and the previous client keeps its state", async () => {
     held = NEW;
     serviceIsActive();
+    host.provide("@cinatra-ai/host:connector-config", {
+      read: (id: string, fallback: unknown) => host.rows.get(id) ?? fallback,
+      write: () => {
+        throw new Error("store down");
+      },
+      delete: () => {},
+    });
+
+    await expect(save(OLD)).rejects.toThrow("Unable to save");
 
     expect(await page()).toMatchObject({ clientId: "id-new", status: "connected" });
   });
 
-  it("the service is unreadable: the stored client counts, and a blank secret keeps it", async () => {
-    host.rows.set("google_oauth", NEW);
-    failed();
-    serviceIsActive(unreadable);
-    expect(await page()).toMatchObject({ clientId: "id-new", status: "incomplete" });
+  it.each([
+    [{ clientId: "id-newer" }, { clientId: "id-newer", clientSecret: "secret-new" }],
+    [{ clientSecret: "secret-newer" }, { clientId: "id-new", clientSecret: "secret-newer" }],
+    [{}, NEW],
+  ])("a blank value keeps the stored one: %o", async (typed, expected) => {
+    serviceIsActive();
 
-    await save({ clientId: "id-newer" });
+    await save(typed);
 
-    expect(stored()).toMatchObject({ clientId: "id-newer", clientSecret: "secret-new" });
-  });
-
-  it("puts nothing of the provider's error into the log, the rows or the answer", async () => {
-    const error = Object.assign(new Error("sent secret-new", { cause: "secret-new" }), {
-      name: "AxiosError client_secret=secret-new",
-      code: "secret-new",
-      status: 400,
-    });
-    serviceIsActive({
-      ensureNangoIntegration: async () => {
-        throw error;
-      },
-    });
-
-    const answer = await save(NEW);
-
-    expect(answer).toEqual({ status: "incomplete" });
-    expect(printed()).toContain("code=request-rejected httpStatus=400 errorClass=other");
-    expect(printed()).not.toContain("secret-new");
-    expect(JSON.stringify([marker(), await page()])).not.toContain("secret-new");
+    expect(stored()).toMatchObject(expected);
+    expect(held).toEqual(expected);
   });
 });
 
-describe("a newer save is under way", () => {
-  /** Copies that arrive when the test says so. */
-  function serviceWithSlowCopies() {
-    const arrivals: (() => void)[] = [];
-    serviceIsActive({
-      ensureNangoIntegration: (input: EnsureInput) =>
-        new Promise((resolve) => {
-          arrivals.push(() => {
-            take(input);
-            resolve("google-oauth");
-          });
-        }),
-    });
-    return async (index: number) => {
-      await vi.waitFor(() => expect(arrivals.length).toBeGreaterThan(index));
-      return arrivals[index];
-    };
-  }
+/** Copies that arrive when the test says so. */
+function serviceWithSlowCopies(processes: ReturnType<typeof createHost>[]) {
+  const arrivals: (() => void)[] = [];
+  serviceIsActive({
+    ensureNangoIntegration: (input: EnsureInput) =>
+      new Promise((resolve) => {
+        arrivals.push(() => {
+          take(input);
+          resolve("google-oauth");
+        });
+      }),
+  });
+  const service = host.providers.get("nango-system")?.impl;
+  for (const process of processes) process.provide("nango-system", service);
+  const copy = async (index: number) => {
+    await vi.waitFor(() => expect(arrivals.length).toBeGreaterThan(index));
+    return arrivals[index];
+  };
+  return Object.assign(copy, { started: () => arrivals.length });
+}
 
-  it("the copy is on its way: the stored client counts, and the status says so", async () => {
+describe("a copy is under way", () => {
+  it("the stored client counts, and the status says that it is being stored", async () => {
     held = OLD;
-    const copy = serviceWithSlowCopies();
+    const copy = serviceWithSlowCopies([host]);
     const saving = save(NEW);
     const arrive = await copy(0);
 
@@ -291,11 +296,33 @@ describe("a newer save is under way", () => {
     expect(await saving).toEqual({ status: "connected" });
   });
 
-  it("a save lands while the service is being read: the answer from before it does not count", async () => {
-    host.rows.set("google_oauth", OLD);
+  it("two saves overlap: the newer client is copied last, and a blank secret keeps it", async () => {
+    const copy = serviceWithSlowCopies([host]);
+    const first = save(OLD);
+    const arriveFirst = await copy(0);
+    const second = save(NEW);
+    // The secret is left blank while the older copy is still under way.
+    const third = save({ clientId: "id-new" });
+    await vi.waitFor(() => expect(stored()).toMatchObject(NEW));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // The next copy waits, or the older one could arrive after it.
+    expect(copy.started()).toBe(1);
+
+    arriveFirst();
+    (await copy(1))();
+    (await copy(2))();
+    await Promise.all([first, second, third]);
+
+    expect(stored()).toMatchObject(NEW);
+    expect(held).toEqual(NEW);
+    expect(marker()).toBeUndefined();
+  });
+
+  it("a read that began before a save does not bring the older client back", async () => {
     held = OLD;
-    let reads = 0;
+    host.rows.set("google_oauth", OLD);
     let answer = () => {};
+    let reads = 0;
     serviceIsActive({
       getNangoOAuth2IntegrationCredentials: () => {
         reads += 1;
@@ -305,93 +332,126 @@ describe("a newer save is under way", () => {
         });
       },
     });
-    const reading = signInClient();
+    const opening = page();
     await vi.waitFor(() => expect(reads).toBe(1));
     await save(NEW);
-
     answer();
+    await opening;
 
-    expect(await reading).toEqual(NEW);
-  });
-
-  it("two saves overlap: the newer client is copied last, and a blank secret keeps it", async () => {
-    const copy = serviceWithSlowCopies();
-    const first = save(OLD);
-    const arriveFirst = await copy(0);
-    const second = save(NEW);
-
-    arriveFirst();
-    (await copy(1))();
-    await Promise.all([first, second]);
-
-    expect(held).toEqual(NEW);
-    expect(marker()).toBeUndefined();
-    expect(await signInClient()).toEqual(NEW);
-  });
-
-  it("the older copy of another process arrives last: the newer client is copied again", async () => {
-    const copy = serviceWithSlowCopies();
-    const first = save(OLD);
-    const arriveFirst = await copy(0);
-    // Another process of the application, on the same rows and the same service.
-    register(host.ctx);
-    const second = save(NEW);
-    (await copy(1))();
-    await second;
-    expect(held).toEqual(NEW);
-
-    arriveFirst();
-    const again = await copy(2);
-    // Meanwhile the service holds the older client; it must not count.
-    expect(held).toEqual(OLD);
-    expect(await signInClient()).toEqual(NEW);
-    again();
-    await first;
-
-    expect(held).toEqual(NEW);
-    expect(marker()).toBeUndefined();
-  });
-
-  it("the older copy fails: the failure is not that of the newer client", async () => {
-    let calls = 0;
-    let fail = () => {};
-    serviceIsActive({
-      ensureNangoIntegration: (input: EnsureInput) => {
-        calls += 1;
-        if (calls > 1) return Promise.resolve(take(input)).then(() => "google-oauth");
-        return new Promise((_resolve, reject) => {
-          fail = () => reject(new Error("refused"));
-        });
-      },
-    });
-    const first = save(OLD);
-    await vi.waitFor(() => expect(calls).toBe(1));
-    const second = save(NEW);
-    fail();
-    await Promise.all([first, second]);
+    await save({ clientId: "id-new" });
 
     expect(stored()).toMatchObject(NEW);
     expect(held).toEqual(NEW);
-    expect(marker()).toBeUndefined();
+  });
+
+  it("a service that never answers stops neither this save nor the next one", async () => {
+    vi.useFakeTimers();
+    serviceIsActive({ ensureNangoIntegration: () => new Promise(() => {}) });
+    const saving = save(OLD);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await saving).toEqual({ status: "incomplete" });
+    expect(marker()).toMatchObject({ status: "failed", code: "unreachable" });
+
+    serviceIsActive();
+    expect(await save(NEW)).toEqual({ status: "connected" });
   });
 });
 
-describe("the stored rows cannot be written", () => {
-  it("the save fails, and the previous client keeps its state", async () => {
+describe("two processes of the application", () => {
+  const status = async (client: ReturnType<typeof createGoogleOAuthClient>) => (await client.getStatus()).status;
+
+  /** Both know the older client; each keeps its own reading of the rows. */
+  async function twoProcesses() {
+    vi.useFakeTimers({ toFake: ["Date"] });
     host.rows.set("google_oauth", OLD);
     held = OLD;
-    serviceIsActive();
-    host.provide("@cinatra-ai/host:connector-config", {
-      read: (id: string, fallback: unknown) => host.rows.get(id) ?? fallback,
-      write: (id: string, value: unknown) => {
-        if (id === "google_oauth") throw new Error("store down");
-        host.rows.set(id, value);
-      },
-      delete: (id: string) => void host.rows.delete(id),
-    });
+    const other = createHost(host.rows);
+    const copy = serviceWithSlowCopies([host, other]);
+    const [one, two] = [createGoogleOAuthClient(host.ctx), createGoogleOAuthClient(other.ctx)];
+    await Promise.all([one.getSettings(), two.getSettings()]);
+    return { one, two, copy, tenSecondsLater: () => vi.setSystemTime(Date.now() + 10_001) };
+  }
 
-    await expect(save(NEW)).rejects.toThrow("Unable to save");
+  it.each(["the older copy arrives last", "the newer copy arrives last"])(
+    "%s: the newer client stays stored, a different copy reads as incomplete, and saving again cures it",
+    async (order) => {
+      const { one, two, copy, tenSecondsLater } = await twoProcesses();
+      const older = one.saveSettings({ clientId: "id-1", clientSecret: "secret-1" });
+      const arriveOlder = await copy(0);
+      const newer = two.saveSettings(NEW);
+      const arriveNewer = await copy(1);
+      if (order.startsWith("the older")) {
+        arriveNewer();
+        await newer;
+        arriveOlder();
+      } else {
+        arriveOlder();
+        await older;
+        arriveNewer();
+      }
+      await Promise.all([older, newer]);
 
-    expect(await page()).toMatchObject({ clientId: "id-old", status: "connected" });
+      expect(stored()).toMatchObject(NEW);
+      const agrees = held?.clientId === "id-new";
+      expect(agrees).toBe(!order.startsWith("the older"));
+      expect(await status(two)).toBe(agrees ? "connected" : "incomplete");
+      tenSecondsLater();
+      expect(await status(one)).toBe(agrees ? "connected" : "incomplete");
+      expect(await one.getSettings()).toMatchObject(NEW);
+
+      const again = one.saveSettings({ clientId: "id-new" });
+      (await copy(2))();
+      await again;
+
+      expect(stored()).toMatchObject(NEW);
+      expect(held).toEqual(NEW);
+      expect(await status(one)).toBe("connected");
+      expect(await status(two)).toBe("connected");
+    },
+  );
+
+  it("a blank secret, saved by a process that has not seen the newer client, does not bring the older one back", async () => {
+    const { one, two, copy, tenSecondsLater } = await twoProcesses();
+    const newer = two.saveSettings(NEW);
+    (await copy(0))();
+    await newer;
+
+    // This process still shows the older client.
+    const blank = one.saveSettings({ clientId: "id-old" });
+    (await copy(1))();
+    await blank;
+
+    expect(stored()).toMatchObject(NEW);
+    // It copied the client it knows, and the status shows it.
+    expect(held).toEqual(OLD);
+    expect(await status(two)).toBe("incomplete");
+    tenSecondsLater();
+    expect(await status(one)).toBe("incomplete");
+  });
+
+  it("a client typed in full is stored, also when this process believes that it is stored already", async () => {
+    const { one, two, copy } = await twoProcesses();
+    const newer = two.saveSettings(NEW);
+    (await copy(0))();
+    await newer;
+
+    const typed = one.saveSettings(OLD);
+    (await copy(1))();
+    await typed;
+
+    expect(stored()).toMatchObject(OLD);
+    expect(held).toEqual(OLD);
+  });
+
+  it("the failure of one process does not hide that the copy of the other is in place", async () => {
+    const { one, two, copy } = await twoProcesses();
+    const newer = two.saveSettings(NEW);
+    (await copy(0))();
+    await newer;
+    host.provide("nango-system", { ...(host.providers.get("nango-system")?.impl as object), ...refusesTheCopy });
+    await one.saveSettings({ clientId: "id-old" });
+    expect(marker()).toMatchObject({ status: "failed" });
+
+    expect(await status(two)).toBe("connected");
   });
 });

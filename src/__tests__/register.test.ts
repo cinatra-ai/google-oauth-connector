@@ -30,6 +30,7 @@ function connectionService(over: Record<string, unknown> = {}) {
     getNangoSettings: () => ({ secretKey: "SYNTHETIC_KEY" }),
     getNangoOAuthCallbackUrl: () => "https://service.example.test/oauth/callback",
     getNangoOAuth2IntegrationCredentials: async () => null,
+    ensureNangoIntegration: async () => "google-oauth",
     getPrimarySavedNangoConnection: () => null,
     ...over,
   });
@@ -97,21 +98,22 @@ describe("the client of the sign-in", () => {
   it("is read anew on every call", async () => {
     register(host.ctx);
     const provider = registered<SignInClientProvider>("sign-in-client");
-    host.rows.set("google_oauth", CLIENT);
+    await getGoogleOAuthDeps().saveSettings(CLIENT);
     expect(await provider.readClient()).toEqual(CLIENT);
-    host.rows.set("google_oauth", { clientId: "id-2", clientSecret: "secret-2" });
+    await getGoogleOAuthDeps().saveSettings({ clientId: "id-2", clientSecret: "secret-2" });
 
     expect(await provider.readClient()).toEqual({ clientId: "id-2", clientSecret: "secret-2" });
   });
 });
 
 describe("the readiness", () => {
-  it("says connected with a complete client, and not connected without one", async () => {
+  it("says connected when the service holds the stored client, and not connected without one", async () => {
+    connectionService({ getNangoOAuth2IntegrationCredentials: async () => CLIENT });
     register(host.ctx);
     const readiness = registered<ConnectorReadinessProvider>("connector-readiness");
 
     expect(await readiness.read({ userId: null })).toEqual({ connected: false });
-    host.rows.set("google_oauth", CLIENT);
+    await getGoogleOAuthDeps().saveSettings(CLIENT);
     expect(await readiness.read({ userId: "ada" })).toEqual({ connected: true });
   });
 });
@@ -135,16 +137,14 @@ describe("the service for the other Google connectors", () => {
 describe("whether a client is configured", () => {
   const COMPLETE = { clientId: "ID_SENTINEL", clientSecret: "SECRET_SENTINEL" };
 
-  // Breaks when an answer that is not known reads as absent, or a value rides out.
+  // Breaks when a client that only the service holds reads as present, or a value rides out.
   it.each([
-    ["the service holds one", "present", undefined, "present"],
-    ["the service has none, one is stored", "absent", COMPLETE, "present"],
-    ["the service cannot say, one is stored", "unknown", COMPLETE, "present"],
-    ["both have none", "absent", undefined, "absent"],
-    ["the service cannot say, none is stored", "unknown", undefined, "unknown"],
-    ["the stored id is blank", "absent", { clientId: " ", clientSecret: "SECRET_SENTINEL" }, "absent"],
-  ])("when %s", async (_name, remote, row, expected) => {
-    connectionService({ readNangoOAuthClientConfigurationPresence: async () => ({ state: remote }) });
+    ["one is stored", COMPLETE, "present"],
+    ["none is stored", undefined, "absent"],
+    ["the secret is missing", { clientId: "ID_SENTINEL" }, "absent"],
+    ["the stored id is blank", { clientId: " ", clientSecret: "SECRET_SENTINEL" }, "absent"],
+  ])("when %s", async (_name, row, expected) => {
+    connectionService({ readNangoOAuthClientConfigurationPresence: async () => ({ state: "present" }) });
     if (row) host.rows.set("google_oauth", row);
     register(host.ctx);
 
@@ -155,23 +155,16 @@ describe("whether a client is configured", () => {
     expect(await service.readConfigurationPresence?.()).toEqual({ state: expected });
   });
 
-  it("is unknown when the stored row cannot be read, or the service fails", async () => {
-    connectionService({ readNangoOAuthClientConfigurationPresence: async () => ({ state: "absent" }) });
+  // Breaks when an answer that is not known reads as absent.
+  it("is unknown when the stored row cannot be read", async () => {
     host.provide("@cinatra-ai/host:connector-config", {
       read: () => {
         throw new Error("SECRET_SENTINEL");
       },
     });
     register(host.ctx);
-    const reader = registered<{ readPresence(): Promise<unknown> }>("connection-configuration-presence");
-    expect(await reader.readPresence()).toEqual({ state: "unknown" });
 
-    connectionService({
-      readNangoOAuthClientConfigurationPresence: async () => {
-        throw new Error("SECRET_SENTINEL");
-      },
-    });
-    host.provide("@cinatra-ai/host:connector-config", { read: (_id: string, fallback: unknown) => fallback });
+    const reader = registered<{ readPresence(): Promise<unknown> }>("connection-configuration-presence");
     expect(await reader.readPresence()).toEqual({ state: "unknown" });
   });
 });

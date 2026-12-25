@@ -374,13 +374,14 @@ describe("without an active connection service", () => {
 });
 
 describe("the client of the connection service", () => {
-  it("wins over the stored one, and its callback address fills a missing one", async () => {
+  // Breaks when a copy that is older, or was changed there, becomes a setting.
+  it("does not replace the stored one; its callback address fills a missing one", async () => {
     host.rows.set("google_oauth", { clientId: "db-id", clientSecret: "db-secret" });
     installNangoStub({ integrationCredentials: { clientId: "nango-id", clientSecret: "nango-secret" } });
 
     expect(await client.getSettings()).toEqual({
-      clientId: "nango-id",
-      clientSecret: "nango-secret",
+      clientId: "db-id",
+      clientSecret: "db-secret",
       redirectUri: "https://api.nango.dev/oauth/callback",
     });
   });

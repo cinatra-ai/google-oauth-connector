@@ -6,18 +6,21 @@
 // every member looks its host service up when it is called.
 //
 // Stored rows, in the host's connector configuration:
-//   google_oauth             client id, client secret, redirect address, and the
-//                            revision of the save that wrote them
-//   google_oauth_nango_sync  the copy to the connection service, while it is
-//                            pending or after it failed; no row once confirmed
+//   google_oauth             client id, client secret, redirect address
+//   google_oauth_nango_sync  the last copy to the connection service, while it
+//                            is under way or after it failed; no row otherwise
 //
-// Which client counts:
-//   no copy row     the service's client; the stored one while the service is
-//                   not active, cannot be read or holds none
-//   pending/failed  the stored client, until the service is seen to hold it
-// The status is "incomplete" with the cause in every state in which the service
-// is not known to hold the client. Access tokens come from the saved connection
-// in the service and do not depend on these rows.
+// THE STORED CLIENT IS THE ONLY ONE THAT COUNTS. The connection service gets a
+// copy, because it needs one to connect an account. The copy is written, and it
+// is read for one purpose: the status compares it with the stored client and
+// says "incomplete" while the two differ. What the service holds never becomes
+// a setting, so an older or a changed copy cannot replace the stored client.
+//
+// The host keeps a row it read for 10 seconds per process. Another process of
+// the application can therefore use the previous client for that long.
+//
+// Access tokens come from the saved connection in the service and do not depend
+// on these rows.
 
 import type {
   ExtensionHostContext,
@@ -42,19 +45,13 @@ export type GoogleOAuthStatus = {
   detail?: string;
 };
 
-/** The stored row. Every save writes a revision of its own. */
-type StoredClient = GoogleOAuthSettings & { revision?: string };
-
 type AccessTokenOptions = { userId?: string; connectorKey?: string };
 
 /**
- * The stored client is not confirmed in the connection service. The marker has a
- * row of its own, so recording a failure never rewrites the credentials. It
- * holds a classified code, never text of the provider, because such text can
- * echo a credential.
- *
- * It counts only until the service is seen to hold the stored client, so a
- * marker left behind is harmless.
+ * The last copy to the connection service. It only gives the cause: whether the
+ * service holds the stored client is decided by comparing the two, so a row left
+ * behind is harmless. It holds a classified code, never text of the provider,
+ * because such text can echo a credential.
  */
 type SyncMarker =
   | { status: "pending"; at: string }
@@ -204,12 +201,9 @@ const SERVICE_UNREADABLE_DETAIL =
   "Check that the Nango server is running and that this instance uses its secret key.";
 
 /**
- * Does the connection service hold the client that is stored here? The
- * comparison takes the stored row, never the resolved settings: those prefer
- * the connection service, so it would be compared with itself.
- *
- * A service that names no secret confirms nothing: a failed change of the
- * secret alone would read as confirmed.
+ * Does the connection service hold the stored client? A service that names no
+ * secret confirms nothing: a failed change of the secret alone would read as
+ * confirmed.
  */
 function serviceHoldsStoredClient(
   stored: GoogleOAuthSettings,
@@ -236,6 +230,22 @@ function logSyncFailure(error: unknown, code: NangoSyncFailureCode): void {
   );
 }
 
+/** After this time a copy counts as failed, so that it cannot stop the next save. */
+const COPY_TIME_LIMIT_MS = 30_000;
+
+/** The outcome of a copy, or "unreachable" when the service does not answer in time. */
+async function withinCopyTime(copy: Promise<NangoSyncFailureCode | null>): Promise<NangoSyncFailureCode | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<NangoSyncFailureCode>((resolve) => {
+    timer = setTimeout(() => resolve("unreachable"), COPY_TIME_LIMIT_MS);
+  });
+  try {
+    return await Promise.race([copy, limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabilities">) {
   function config(): HostConnectorConfigService {
     const provider = ctx.capabilities.resolveProviders("@cinatra-ai/host:connector-config")[0];
@@ -257,7 +267,7 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
     return surface;
   }
 
-  const readStored = (): StoredClient => config().read<StoredClient>(SETTINGS_KEY, {});
+  const readStored = (): GoogleOAuthSettings => config().read<GoogleOAuthSettings>(SETTINGS_KEY, {});
   const readMarker = () => config().read<SyncMarker | null>(SYNC_MARKER_KEY, null);
   const now = () => new Date().toISOString();
 
@@ -266,56 +276,44 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
     else config().delete(SYNC_MARKER_KEY);
   }
 
-  const redirectUriOf = (stored: StoredClient) =>
+  const redirectUriOf = (stored: GoogleOAuthSettings) =>
     stored.redirectUri ?? nangoOrNull()?.getNangoOAuthCallbackUrl();
 
-  /** What the connection service holds. It never throws. */
-  async function readService(): Promise<{ state: "read" | "inactive" | "unreadable"; held: HeldClient | null }> {
-    const service = nangoOrNull();
-    if (!service) return { state: "inactive", held: null };
-    try {
-      const held = await service.getNangoOAuth2IntegrationCredentials(service.providerConfigKeys.googleOAuth);
-      return { state: "read", held };
-    } catch {
-      return { state: "unreadable", held: null };
-    }
-  }
-
-  /** The client that counts, and why. See the table at the top. */
-  async function resolveClient() {
-    let service: Awaited<ReturnType<typeof readService>>;
-    let stored = readStored();
-    let revision: string | undefined;
-    do {
-      // Again when a save landed meanwhile: the answer is then the one before it.
-      revision = stored.revision;
-      service = await readService();
-      stored = readStored();
-    } while (stored.revision !== revision);
-
-    const marker = readMarker();
-    const unconfirmed = marker && !serviceHoldsStoredClient(stored, service.held) ? marker : null;
-    const { clientId, clientSecret } =
-      !unconfirmed && service.held && isComplete(service.held) ? service.held : stored;
-    const settings: GoogleOAuthSettings = { clientId, clientSecret, redirectUri: redirectUriOf(stored) };
-    return { settings, unconfirmed, serviceState: service.state };
-  }
-
-  /** Rejects when neither the service nor the stored row can tell the client:
-   * "none" would be a guess. */
+  /** The stored client. */
   async function getSettings(): Promise<GoogleOAuthSettings> {
-    const { settings, serviceState } = await resolveClient();
-    if (serviceState === "unreadable" && !isComplete(settings)) {
-      throw new Error(`${PACKAGE_NAME}: the connection service could not be read.`);
+    const stored = readStored();
+    return {
+      clientId: stored.clientId,
+      clientSecret: stored.clientSecret,
+      redirectUri: redirectUriOf(stored),
+    };
+  }
+
+  /** Why the service is not known to hold the stored client, or null when it does. */
+  async function readCopyProblem(stored: CompleteClient, hasConnectedAccount: boolean): Promise<string | null> {
+    const service = nangoOrNull();
+    if (!service) return describeNangoSyncFailure("service-not-active");
+    let held: HeldClient | null = null;
+    let unreadable = false;
+    try {
+      held = await service.getNangoOAuth2IntegrationCredentials(service.providerConfigKeys.googleOAuth);
+    } catch {
+      unreadable = true;
     }
-    return settings;
+    if (serviceHoldsStoredClient(stored, held)) return null;
+    const lastCopy = readMarker();
+    if (lastCopy?.status === "pending") return COPY_PENDING_DETAIL;
+    if (lastCopy) return describeNangoSyncFailure(lastCopy.code, { hasConnectedAccount });
+    if (unreadable) return SERVICE_UNREADABLE_DETAIL;
+    // The service holds another client or none. It also answers "none" for some
+    // failed reads, so "connected" would be a guess.
+    return describeNangoSyncFailure("mirror-not-confirmed", { hasConnectedAccount });
   }
 
   async function getStatus(): Promise<GoogleOAuthStatus> {
-    const { settings, unconfirmed, serviceState } = await resolveClient();
+    const settings = await getSettings();
     // The connection of the instance only, never a person's own.
     const savedConnection = nangoOrNull()?.getPrimarySavedNangoConnection(CONNECTION_KEY, { scope: "app" });
-    const hasConnectedAccount = Boolean(savedConnection);
     const incomplete = (detail: string): GoogleOAuthStatus => ({
       status: "incomplete",
       accountEmail: savedConnection?.email,
@@ -323,19 +321,9 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
     });
 
     // Before every "connected": an instance with a connected account whose new
-    // client did not reach the service must say so. A stale marker is ignored
-    // here, not removed; the next successful save removes it.
-    if (unconfirmed) {
-      return incomplete(
-        unconfirmed.status === "pending"
-          ? COPY_PENDING_DETAIL
-          : describeNangoSyncFailure(unconfirmed.code, { hasConnectedAccount }),
-      );
-    }
-    if (serviceState === "unreadable") return incomplete(SERVICE_UNREADABLE_DETAIL);
-    if (serviceState === "inactive" && isComplete(settings)) {
-      return incomplete(describeNangoSyncFailure("service-not-active"));
-    }
+    // client did not reach the service must say so.
+    const problem = isComplete(settings) ? await readCopyProblem(settings, Boolean(savedConnection)) : null;
+    if (problem) return incomplete(problem);
     if (savedConnection) {
       return {
         status: "connected",
@@ -384,61 +372,44 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
     }
   }
 
-  /**
-   * Copies the stored client until the newest one is in the service, and records
-   * the outcome for that one only. An older copy can arrive after a newer one,
-   * from another process of the application; the newest is then copied again, or
-   * a blank secret saved later would put the older client back.
-   */
-  async function copyNewestClient(): Promise<void> {
-    // Not pending: the copy of another save took this client along.
-    while (readMarker()?.status === "pending") {
-      const attempt = readStored();
-      if (!isComplete(attempt)) return writeMarker(null);
-      const code = await mirrorClient(attempt);
-      if (readStored().revision === attempt.revision) {
-        writeMarker(code ? { status: "failed", code, at: now() } : null);
-        return;
-      }
-      writeMarker({ status: "pending", at: now() });
-    }
+  /** Copies what the store holds at this moment, and records the outcome. */
+  async function copyStoredClient(): Promise<void> {
+    const stored = readStored();
+    if (!isComplete(stored)) return writeMarker(null);
+    writeMarker({ status: "pending", at: now() });
+    const code = await withinCopyTime(mirrorClient(stored));
+    writeMarker(code ? { status: "failed", code, at: now() } : null);
   }
 
-  /** One copy at a time, so that the copies of this process keep their order. */
+  /** One copy at a time, so that the newest client of this process is copied last. */
   let copies: Promise<void> = Promise.resolve();
   function queueCopy(): Promise<void> {
-    copies = copies.then(copyNewestClient).catch((error) => {
-      // The marker stays pending, so the stored client keeps counting.
-      logSyncFailure(error, "unknown");
-    });
+    copies = copies.then(copyStoredClient).catch((error) => logSyncFailure(error, "unknown"));
     return copies;
   }
 
   /**
-   * Saves the client. A blank value keeps the one the page shows. The values are
-   * stored first and copied to the connection service after that, so a service
-   * that fails never costs the person what they typed. A failed copy does not
-   * throw: the save has landed, and the status says what is missing.
+   * Saves the client. A blank value keeps the stored one. The values are stored
+   * first and copied to the connection service after that, so a service that
+   * fails never costs the person what they typed. A failed copy does not throw:
+   * the save has landed, and the status says what is missing.
    */
   async function saveSettings(input: GoogleOAuthSettings): Promise<GoogleOAuthSettings> {
-    const clientId = input.clientId?.trim();
+    const stored = readStored();
     const clientSecret = input.clientSecret?.trim();
-    // Both values given: nothing has to be read from the service first.
-    const kept = clientId && clientSecret ? null : await getSettings();
     const next: GoogleOAuthSettings = {
-      redirectUri: input.redirectUri?.trim() || redirectUriOf(readStored()),
-      clientId: clientId || kept?.clientId,
-      clientSecret: clientSecret || kept?.clientSecret,
+      redirectUri: input.redirectUri?.trim() || redirectUriOf(stored),
+      clientId: input.clientId?.trim() || stored.clientId,
+      clientSecret: clientSecret || stored.clientSecret,
     };
-    // The marker goes first: a new client without one would count as confirmed.
-    const previous = readMarker();
-    writeMarker(isComplete(next) ? { status: "pending", at: now() } : null);
-    try {
-      config().write(SETTINGS_KEY, { ...next, revision: crypto.randomUUID() } satisfies StoredClient);
-    } catch (error) {
-      writeMarker(previous);
-      throw error;
-    }
+    // "Save again" with nothing changed only repeats the copy. Writing the row
+    // would put this process's reading of it over a client that another process
+    // saved in the last 10 seconds.
+    const changed =
+      clientSecret ||
+      next.clientId !== stored.clientId ||
+      (input.redirectUri?.trim() && next.redirectUri !== stored.redirectUri);
+    if (changed) config().write(SETTINGS_KEY, next);
     await queueCopy();
     return next;
   }
@@ -508,24 +479,12 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
 
   /**
    * Is an OAuth client configured? Answers with a state only, never with a
-   * value. A source that cannot be read is "unknown", never "absent".
+   * value. A row that cannot be read is "unknown", never "absent".
    */
   async function readConfigurationPresence(): Promise<{ state: "present" | "absent" | "unknown" }> {
-    let remote: "present" | "absent" | "unknown" = "unknown";
-    try {
-      const service = nangoOrNull();
-      const answer = await service?.readNangoOAuthClientConfigurationPresence?.(
-        service.providerConfigKeys.googleOAuth,
-        async () => service.getNangoSettings(),
-      );
-      if (answer?.state === "present" || answer?.state === "absent") remote = answer.state;
-    } catch {
-      // Stays unknown.
-    }
-    if (remote === "present") return { state: "present" };
     try {
       const { clientId, clientSecret } = readStored();
-      return { state: clientId?.trim() && clientSecret?.trim() ? "present" : remote };
+      return { state: clientId?.trim() && clientSecret?.trim() ? "present" : "absent" };
     } catch {
       return { state: "unknown" };
     }
