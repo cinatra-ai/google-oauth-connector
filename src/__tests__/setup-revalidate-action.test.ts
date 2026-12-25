@@ -16,24 +16,19 @@
  *   - the revalidated path is the SAME literal `./index.ts` publishes as
  *     `settingsHref`, so a future route rename cannot leave a revalidate
  *     pointing at a path that no longer exists;
- *   - the status is read BACK through the host facade so the caller can tell a
+ *   - the status is read BACK through the connection so the caller can tell a
  *     clean save from the cinatra#2552 degraded one, and a read-back failure
  *     never turns a landed save into a reported failure;
  *   - no secret and no provider-supplied text rides out on the result.
  */
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 const revalidatePath = vi.fn((_path: string) => {});
 const requireExtensionAction = vi.fn(async (_packageId: string, _action: string) => {});
 
-type Provider = {
-  getSettings: ReturnType<typeof vi.fn>;
-  getStatus: ReturnType<typeof vi.fn>;
-  getOAuthCallbackUrl: ReturnType<typeof vi.fn>;
-  saveSettings: ReturnType<typeof vi.fn>;
-};
+type Provider = { [K in keyof GoogleOAuthConnectorDeps]: Mock<GoogleOAuthConnectorDeps[K]> };
 
 let provider: Provider;
 
@@ -44,10 +39,11 @@ vi.mock("next/cache", () => ({
 vi.mock("@cinatra-ai/sdk-extensions", () => ({
   requireExtensionAction: (packageId: string, action: string) =>
     requireExtensionAction(packageId, action),
-  requireGoogleOAuthConnectionProvider: () => provider,
 }));
 
 import { saveGoogleOAuthConnectionAction } from "../actions";
+import { recordConsole } from "./fixtures/printed";
+import { registerGoogleOAuthConnector, type GoogleOAuthConnectorDeps } from "../deps";
 
 const SETUP_PATH = "/connectors/cinatra-ai/google-oauth-connector/setup";
 
@@ -67,16 +63,22 @@ function stubProvider(over: Partial<Provider> = {}): Provider {
   } as Provider;
 }
 
-let consoleError: ReturnType<typeof vi.spyOn>;
+let printed: () => string;
 
 beforeEach(() => {
   vi.clearAllMocks();
   provider = stubProvider();
-  consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+  registerGoogleOAuthConnector({
+    getSettings: () => provider.getSettings(),
+    getStatus: () => provider.getStatus(),
+    getOAuthCallbackUrl: () => provider.getOAuthCallbackUrl(),
+    saveSettings: (input) => provider.saveSettings(input),
+  });
+  printed = recordConsole();
 });
 
 afterEach(() => {
-  consoleError.mockRestore();
+  vi.restoreAllMocks();
 });
 
 describe("saveGoogleOAuthConnectionAction — post-save refresh (#57)", () => {
@@ -131,8 +133,8 @@ describe("saveGoogleOAuthConnectionAction — post-save refresh (#57)", () => {
 
     // The logged payload IS the closed shape — asserted directly, so a future
     // change that smuggles `error.message` in under another key still fails.
-    expect(consoleError).toHaveBeenCalledWith(expect.any(String), { threw: "error" });
-    const logged = JSON.stringify(consoleError.mock.calls);
+    expect(console.error).toHaveBeenCalledWith(expect.any(String), { threw: "error" });
+    const logged = printed();
     expect(logged).not.toContain("s3cret");
     expect(logged).not.toContain("status code 401");
   });
@@ -152,7 +154,7 @@ describe("saveGoogleOAuthConnectionAction — post-save refresh (#57)", () => {
       saveGoogleOAuthConnectionAction(formDataOf({ clientId: "abc", clientSecret: "s3cret" })),
     ).rejects.toThrow("Unable to save the Google OAuth connection.");
 
-    expect(JSON.stringify(consoleError.mock.calls)).not.toContain("s3cret");
+    expect(printed()).not.toContain("s3cret");
   });
 
   it("does not reject a LANDED save when the revalidate throws", async () => {
@@ -167,7 +169,7 @@ describe("saveGoogleOAuthConnectionAction — post-save refresh (#57)", () => {
 
     expect(provider.saveSettings).toHaveBeenCalled();
     expect(result.status).toBe("connected");
-    expect(JSON.stringify(consoleError.mock.calls)).toContain("revalidate failed");
+    expect(printed()).toContain("revalidate failed");
     // The second surface is independent — it still gets its refresh.
     expect(revalidatePath).toHaveBeenCalledWith("/connectors");
   });
@@ -182,7 +184,7 @@ describe("saveGoogleOAuthConnectionAction — post-save refresh (#57)", () => {
     expect(revalidatePath).not.toHaveBeenCalled();
   });
 
-  it("returns the status read BACK from the host facade, not the submitted values", async () => {
+  it("returns the status read BACK from the connection, not the submitted values", async () => {
     provider = stubProvider({
       getStatus: vi.fn(async () => ({
         status: "incomplete" as const,
@@ -227,7 +229,7 @@ describe("saveGoogleOAuthConnectionAction — post-save refresh (#57)", () => {
     expect(revalidatePath).toHaveBeenCalledWith(SETUP_PATH);
     // Leak rail: the read-back log records a CLOSED shape, never the error's
     // own text (a connection-service message can echo back what was sent).
-    const logged = JSON.stringify(consoleError.mock.calls);
+    const logged = printed();
     expect(logged).toContain("read-back failed");
     expect(logged).not.toContain("ECONNREFUSED");
     expect(logged).not.toContain("nango unreachable");

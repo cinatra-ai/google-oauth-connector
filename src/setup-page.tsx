@@ -1,13 +1,7 @@
 // Dispatch-route entry for the Google OAuth connector setup page.
 //
-// Owns the setup-impl IN-PACKAGE (SDK-only decouple): the OAuth data
-// facade is resolved through the SDK's host-injected
-// `requireGoogleOAuthConnectionProvider()` DI slot (bound at boot by
-// src/lib/register-google-oauth-provider.ts) — the connector never imports the
-// host runtime package `@cinatra-ai/google-oauth-connection`. The same slot
-// backs the save action at `./actions` (which can't close over ctx). Using one
-// SDK DI contract for both render and action keeps the connector off the host
-// `ctx.capabilities` registry entirely.
+// The page reads the connection through the slot that `register(ctx)` filled
+// (`./deps`), as its save action in `./actions` does.
 //
 // Per the extended connector setup-page spec (design/specs/app-connectors.html
 // §II — tabbed setup page; config how-to in a Help tab always last), this
@@ -23,7 +17,7 @@
 import { ConnectorSetupPage } from "@cinatra-ai/sdk-ui/connector-setup-page";
 import { Tabs, TabsContent, TabsListRow, TabsTrigger } from "@cinatra-ai/sdk-ui/tabs";
 import type { ExtensionHostContext } from "@cinatra-ai/sdk-extensions";
-import { requireGoogleOAuthConnectionProvider } from "@cinatra-ai/sdk-extensions";
+import { getGoogleOAuthDeps } from "./deps";
 import { ExternalLink } from "./ui/external-link";
 import { GoogleOAuthSettingsForm } from "./settings-form";
 
@@ -35,13 +29,12 @@ type ConnectorSetupPageProps = {
 };
 
 export default async function GoogleOAuthConnectorSetupPage({ ctx }: ConnectorSetupPageProps) {
-  // Resolve the host-bound facade via the SDK DI slot. Fails CLOSED (throws) if
-  // the host never wired it — a boot-wiring bug, surfaced by the route's error
-  // boundary rather than silently rendering an empty form.
-  const facade = requireGoogleOAuthConnectionProvider();
+  // Throws when the connector is not activated, so the route shows an error and
+  // never an empty form.
+  const connection = getGoogleOAuthDeps();
 
-  const [settings, status] = await Promise.all([facade.getSettings(), facade.getStatus()]);
-  const nangoCallbackUri = facade.getOAuthCallbackUrl();
+  const [settings, status] = await Promise.all([connection.getSettings(), connection.getStatus()]);
+  const nangoCallbackUri = connection.getOAuthCallbackUrl();
   // App base URL comes from the host through the ambient `ctx.runtime` port —
   // extension code must not read `process.env` directly (host/extension
   // boundary). The host resolves its auth base URL behind this port; the
@@ -51,7 +44,7 @@ export default async function GoogleOAuthConnectorSetupPage({ ctx }: ConnectorSe
 
   // The OAuth client SECRET is write-only: never send it to the client. The form
   // renders the secret field empty + a "saved" indicator; saving a blank secret
-  // KEEPS the stored value (saveGoogleOAuthSettings merges `input.clientSecret?.trim()
+  // KEEPS the stored value (`saveSettings` merges `input.clientSecret?.trim()
   // || current.clientSecret`). The clientId is not secret (it appears in the OAuth
   // authorization URL the browser already sees), so it is pre-filled.
   const administration = {
