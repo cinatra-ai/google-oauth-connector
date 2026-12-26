@@ -44,7 +44,10 @@ vi.mock("next/cache", () => ({
 vi.mock("@cinatra-ai/sdk-extensions", () => ({
   requireExtensionAction: (packageId: string, action: string) =>
     requireExtensionAction(packageId, action),
-  requireGoogleOAuthConnectionProvider: () => provider,
+}));
+
+vi.mock("../deps", () => ({
+  getGoogleOAuthDeps: () => provider,
 }));
 
 import { saveGoogleOAuthConnectionAction } from "../actions";

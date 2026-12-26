@@ -6,20 +6,11 @@
 // `requireAdminSession` — "manage" on this connector is the right authority
 // (org_owner/org_admin/platform_admin, fail-closed) and keeps the connector
 // free of `@/lib/auth-session`.
-//
-// The concrete `saveSettings` impl lives in the HOST runtime package
-// (`@cinatra-ai/google-oauth-connection`, under `packages/`), reachable only
-// host-side — this server action runs in a separate bundle with no `ctx`, so it
-// resolves the impl through the SDK's host-injected
-// `requireGoogleOAuthConnectionProvider()` DI slot, bound by the host at boot
-// (`src/lib/register-google-oauth-provider.ts` → `setGoogleOAuthConnectionProvider`).
 
 import { z } from "zod";
 import { revalidatePath } from "next/cache";
-import {
-  requireExtensionAction,
-  requireGoogleOAuthConnectionProvider,
-} from "@cinatra-ai/sdk-extensions";
+import { requireExtensionAction } from "@cinatra-ai/sdk-extensions";
+import { getGoogleOAuthDeps } from "./deps";
 
 const googleOAuthConnectorSchema = z.object({
   clientId: z.string().optional(),
@@ -46,7 +37,7 @@ const CONNECTORS_INDEX_PATH = "/connectors";
  * raises could put the submitted client secret in either one. The return value
  * is always one of a fixed set of strings, so this connector's logs can never
  * become a place a credential lands. The classified CAUSE of a connection-
- * service failure is already logged by the provider itself (cinatra#2552).
+ * service failure is already logged by the connector client.
  */
 function describeThrownShape(error: unknown): string {
   return error instanceof Error ? "error" : typeof error;
@@ -62,7 +53,7 @@ export async function saveGoogleOAuthConnectionAction(formData: FormData) {
     // saveSettings honours the "leave blank to keep the saved value" contract
     // (blank inputs merge with the current saved values), so pass the optional
     // values straight through.
-    await requireGoogleOAuthConnectionProvider().saveSettings({
+    await getGoogleOAuthDeps().saveSettings({
       clientId: parsed.clientId,
       clientSecret: parsed.clientSecret,
     });
@@ -74,7 +65,7 @@ export async function saveGoogleOAuthConnectionAction(formData: FormData) {
     // PRODUCTION build; a development build serializes the real message to the
     // browser. Nothing is lost by dropping it: the form shows static copy for a
     // failed save either way (`settings-form.tsx`). Same rail cinatra#2552 set
-    // server-side — the provider already logs its OWN classified failure code
+    // server-side — the client already logs its OWN classified failure code
     // there, so this line only has to mark which call failed.
     console.error("[connector-google-oauth] saveGoogleOAuthConnectionAction failed", {
       threw: describeThrownShape(error),
@@ -124,7 +115,7 @@ export async function saveGoogleOAuthConnectionAction(formData: FormData) {
   // ride out on the action result.
   let status: "connected" | "incomplete" | "not_connected" | undefined;
   try {
-    status = (await requireGoogleOAuthConnectionProvider().getStatus()).status;
+    status = (await getGoogleOAuthDeps().getStatus()).status;
   } catch (error) {
     // A read-back failure must never turn a landed save into a reported
     // failure. The revalidated render owns the durable state either way; the
