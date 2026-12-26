@@ -175,9 +175,22 @@ describe("the sign-in client", () => {
   const serviceSecret = { clientSecret: SERVICE_CLIENT.clientSecret };
   const padded = { clientId: " stored-id ", clientSecret: " stored-secret " };
 
+  // The application's reader takes each value by itself, so its sign-in can get
+  // one value from the connection service and the other from the stored row.
   it.each([
-    ["uses the service ID with the stored secret", serviceId, padded, { ...padded, ...serviceId }],
-    ["uses the stored ID with the service secret", serviceSecret, padded, { ...padded, ...serviceSecret }],
+    ["the service's ID and the stored secret", serviceId, { ...padded, ...serviceId }],
+    ["the stored ID and the service's secret", serviceSecret, { ...padded, ...serviceSecret }],
+  ])(
+    "same answer as the reader in core, also for a pair from two sources: %s",
+    async (_name, service, expected) => {
+      row = padded;
+      installNango(async () => service);
+      const { signIn } = await activate();
+      expect(await signIn.readClient()).toStrictEqual(expected);
+    },
+  );
+
+  it.each([
     ["prefers the service over blank values", SERVICE_CLIENT, { clientId: " ", clientSecret: " " }, SERVICE_CLIENT],
     ["prefers the service over non-text values", SERVICE_CLIENT, { clientId: 42, clientSecret: true }, SERVICE_CLIENT],
     ["returns null for a blank fallback ID", serviceSecret, { ...CLIENT, clientId: " " }, null],
