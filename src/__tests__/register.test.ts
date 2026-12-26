@@ -9,7 +9,11 @@ import { getGoogleOAuthDeps } from "../deps";
 const PACKAGE_NAME = "@cinatra-ai/google-oauth-connector";
 const CLIENT = { clientId: "ID_SENTINEL", clientSecret: "SECRET_SENTINEL" };
 
+const SERVICE_CLIENT = { clientId: "service-id", clientSecret: "service-secret" };
+const GOOGLE_OAUTH = "@cinatra-ai/host:google-oauth";
+
 let row: unknown;
+let syncMarker: unknown;
 let readFails: boolean;
 let failingCapability: string | undefined;
 let lookups: string[];
@@ -18,12 +22,14 @@ let ctx: ExtensionHostContext;
 
 beforeEach(() => {
   row = undefined;
+  syncMarker = undefined;
   readFails = false;
   failingCapability = undefined;
   lookups = [];
   const config = {
     read: (id: string, fallback: unknown) => {
       if (readFails) throw new Error("SECRET_SENTINEL");
+      if (id === "google_oauth_nango_sync") return syncMarker ?? fallback;
       return id === "google_oauth" && row !== undefined ? row : fallback;
     },
   };
@@ -95,78 +101,126 @@ describe("the server entry", () => {
   });
 });
 
-describe("the stored client", () => {
-  // Breaks when the address of the connection service becomes the callback of
-  // the sign-in, which Google would refuse, or when a value is in the state.
-  it("is supplied to the sign-in without the redirect address, and reads as present", async () => {
+function installNango(readCredentials: () => Promise<Partial<typeof CLIENT> | null>) {
+  providers.set("nango-system", {
+    packageName: "nango",
+    impl: {
+      isNangoConfigured: () => true,
+      getNangoStatus: () => ({ status: "connected", detail: "" }),
+      getNangoSettings: () => ({ secretKey: "fake-key" }),
+      providerConfigKeys: { googleOAuth: "cinatra-google-oauth" },
+      getNangoOAuthCallbackUrl: () => "https://service.example.test/oauth/callback",
+      getNangoOAuth2IntegrationCredentials: readCredentials,
+    },
+  });
+}
+
+describe("the sign-in client", () => {
+  it("reads the connection service on every call and falls back when it has no client", async () => {
     row = { ...CLIENT, redirectUri: "https://service.example.test/oauth/callback" };
-    const { signIn, presence } = await activate();
+    let credentials: typeof CLIENT | null = SERVICE_CLIENT;
+    installNango(async () => credentials);
+    const { signIn } = await activate();
 
     expect(signIn.signInId).toBe("google");
-    expect(await signIn.readClient()).toEqual(CLIENT);
-    expect(await presence.readPresence()).toEqual({ state: "present" });
+    expect(await signIn.readClient()).toStrictEqual(SERVICE_CLIENT);
+    credentials = null;
+    expect(await signIn.readClient()).toStrictEqual(CLIENT);
   });
 
-  // Breaks when the sign-in and the setup state judge the same row differently.
+  // The four places a client can stand. The connection service is read first.
   it.each([
-    ["nothing is stored", undefined],
-    ["the row is empty", {}],
-    ["the row is null", null],
-    ["the secret is missing", { clientId: "ID_SENTINEL" }],
-    ["the id is missing", { clientSecret: "SECRET_SENTINEL" }],
-    ["the id is empty", { ...CLIENT, clientId: "" }],
-    ["the id is blank", { ...CLIENT, clientId: " \t" }],
-    ["the secret is blank", { ...CLIENT, clientSecret: "  " }],
-    ["the id is not text", { ...CLIENT, clientId: 7 }],
-    ["the secret is not text", { ...CLIENT, clientSecret: { value: "x" } }],
-  ])("is null for the sign-in and absent when %s", async (_name, stored) => {
+    ["only in the connection service", undefined, SERVICE_CLIENT, SERVICE_CLIENT],
+    ["only stored", CLIENT, null, CLIENT],
+    ["different in both", CLIENT, SERVICE_CLIENT, SERVICE_CLIENT],
+    ["nowhere", undefined, null, null],
+  ])("supplies the right client when it stands %s", async (_name, stored, service, expected) => {
     row = stored;
-    const { signIn, presence } = await activate();
-
-    expect(await signIn.readClient()).toBeNull();
-    expect(await presence.readPresence()).toEqual({ state: "absent" });
-  });
-
-  // Breaks when the client is kept after the first read.
-  it("is read anew on every call", async () => {
-    const { signIn, presence } = await activate();
-    expect(await signIn.readClient()).toBeNull();
-    row = CLIENT;
-    expect(await signIn.readClient()).toEqual(CLIENT);
-    expect(await presence.readPresence()).toEqual({ state: "present" });
-    row = { clientId: "id-2", clientSecret: "secret-2" };
-    expect(await signIn.readClient()).toEqual({ clientId: "id-2", clientSecret: "secret-2" });
-    row = undefined;
-    expect(await presence.readPresence()).toEqual({ state: "absent" });
-    expect(await signIn.readClient()).toBeNull();
-  });
-
-  it("uses a replacement configuration provider on both paths", async () => {
-    row = CLIENT;
-    const { signIn, presence } = await activate();
-    expect(await signIn.readClient()).toEqual(CLIENT);
-    expect(await presence.readPresence()).toEqual({ state: "present" });
-    const replacement = { clientId: "other", clientSecret: "new" };
     let reads = 0;
-    providers.set("@cinatra-ai/host:connector-config", {
-      packageName: "@cinatra-ai/host",
-      impl: { read: () => { reads++; return replacement; } },
+    installNango(async () => {
+      reads += 1;
+      return service;
     });
-    expect(await presence.readPresence()).toEqual({ state: "present" });
+    const { signIn } = await activate();
+
+    expect(await signIn.readClient()).toStrictEqual(expected);
     expect(reads).toBe(1);
-    expect(await signIn.readClient()).toEqual(replacement);
   });
 
-  // Breaks when an answer that is not known reads as "no client".
-  it.each([
-    ["the row cannot be read", () => void (readFails = true)],
-    ["the host service is missing", () => void providers.delete("@cinatra-ai/host:connector-config")],
-  ])("is an error for the sign-in and unknown when %s", async (_name, breakIt) => {
+  it("uses the stored client until nango-system registers", async () => {
     row = CLIENT;
-    const { signIn, presence } = await activate();
-    breakIt();
+    const { signIn } = await activate();
+    expect(await signIn.readClient()).toEqual(CLIENT);
 
-    await expect(signIn.readClient()).rejects.toThrow();
-    expect(await presence.readPresence()).toEqual({ state: "unknown" });
+    installNango(async () => SERVICE_CLIENT);
+    expect(await signIn.readClient()).toEqual(SERVICE_CLIENT);
+  });
+
+  it("uses the stored client after a failed sync leaves a different client in the service", async () => {
+    row = CLIENT;
+    installNango(async () => SERVICE_CLIENT);
+    const { signIn } = await activate();
+    expect(await signIn.readClient()).toEqual(SERVICE_CLIENT);
+
+    syncMarker = { status: "failed", code: "unreachable", at: "2026-01-01T00:00:00Z" };
+    expect(await signIn.readClient()).toEqual(CLIENT);
+  });
+
+  it.each([{ clientId: "id" }, { clientSecret: "secret" }])(
+    "returns null when the service pair becomes incomplete (%o)", async (partial) => {
+      let credentials: Partial<typeof CLIENT> = SERVICE_CLIENT;
+      installNango(async () => credentials);
+      const { signIn } = await activate();
+      expect(await signIn.readClient()).toEqual(SERVICE_CLIENT);
+
+      credentials = partial;
+      expect(await signIn.readClient()).toBeNull();
+    },
+  );
+
+  it("propagates a failed service read even with a stored client", async () => {
+    row = CLIENT;
+    installNango(async () => { throw new Error("service read failed"); });
+    const { signIn } = await activate();
+    await expect(signIn.readClient()).rejects.toThrow("service read failed");
+  });
+
+  it("propagates a failed storage read even with a service client", async () => {
+    installNango(async () => SERVICE_CLIENT);
+    const { signIn } = await activate();
+    expect(await signIn.readClient()).toEqual(SERVICE_CLIENT);
+    readFails = true;
+    await expect(signIn.readClient()).rejects.toThrow("SECRET_SENTINEL");
+  });
+});
+
+describe("configuration presence", () => {
+  it.each(["present", "absent", "unknown"])("reports only the host state %s", async (state) => {
+    row = state === "present" ? undefined : CLIENT;
+    providers.set(GOOGLE_OAUTH, {
+      packageName: "@cinatra-ai/host",
+      impl: { readConfigurationPresence: async () => ({ state, ...CLIENT }) },
+    });
+    const { presence } = await activate();
+
+    expect(await presence.readPresence()).toStrictEqual({ state });
+    expect(lookups).toEqual([GOOGLE_OAUTH]);
+  });
+
+  it.each([
+    ["the provider is missing", undefined],
+    ["the member is missing", {}],
+    ["the member throws", { readConfigurationPresence: async () => { throw new Error("SECRET_SENTINEL"); } }],
+  ])("returns only unknown when %s", async (_name, impl) => {
+    row = CLIENT;
+    const { presence } = await activate();
+    if (impl) providers.set(GOOGLE_OAUTH, { packageName: "@cinatra-ai/host", impl });
+    expect(await presence.readPresence()).toStrictEqual({ state: "unknown" });
+
+    providers.set(GOOGLE_OAUTH, {
+      packageName: "@cinatra-ai/host",
+      impl: { readConfigurationPresence: async () => ({ state: "absent" }) },
+    });
+    expect(await presence.readPresence()).toStrictEqual({ state: "absent" });
   });
 });
