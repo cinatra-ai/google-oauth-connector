@@ -176,13 +176,16 @@ describe("client.saveSettings ordering", () => {
   });
 
   it("never logs provider-echoed text — only the classified code and the status", async () => {
-    installNangoStub({ ensureRejectsWith: new Error("secret key sk-live-abc123 was rejected") });
+    const error = new Error("secret key sk-live-abc123 was rejected");
+    error.name = "Rejected sk-live-name456";
+    installNangoStub({ ensureRejectsWith: error });
     await client.saveSettings({ clientId: "typed-id", clientSecret: "typed-secret" });
 
     const logged = warnSpy.mock.calls.flat().join(" ");
     expect(logged).toContain("code=unknown");
     expect(logged).not.toContain("sk-live-abc123");
     expect(logged).not.toContain("was rejected");
+    expect(logged).not.toContain("sk-live-name456");
   });
 
   it("never resurrects older credentials when a concurrent save already won", async () => {

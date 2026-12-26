@@ -147,8 +147,7 @@ function logNangoSyncFailure(error: unknown, code: NangoSyncFailureCode): void {
   console.warn(
     "[google-oauth-connector] the Google OAuth client was saved locally, but the " +
       `connection-service (Nango) sync did not complete (cinatra#2545): code=${code}` +
-      (status === null ? "" : ` httpStatus=${status}`) +
-      ` errorClass=${error instanceof Error ? error.name : typeof error}`,
+      (status === null ? "" : ` httpStatus=${status}`),
   );
 }
 
