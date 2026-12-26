@@ -149,6 +149,7 @@ describe("the sign-in client", () => {
 
   it.each([
     ["nothing stored", undefined],
+    ["a null row", null],
     ["an empty row", {}],
     ["a missing secret", { clientId: CLIENT.clientId }],
     ["a missing ID", { clientSecret: CLIENT.clientSecret }],
@@ -164,11 +165,11 @@ describe("the sign-in client", () => {
     expect(await signIn.readClient()).toBeNull();
   });
 
-  it("rejects when the stored row is null", async () => {
+  it("returns the service client when the stored row is null", async () => {
     row = null;
-    installNango(async () => null);
+    installNango(async () => SERVICE_CLIENT);
     const { signIn } = await activate();
-    await expect(signIn.readClient()).rejects.toThrow(TypeError);
+    expect(await signIn.readClient()).toStrictEqual(SERVICE_CLIENT);
   });
 
   const serviceId = { clientId: SERVICE_CLIENT.clientId };

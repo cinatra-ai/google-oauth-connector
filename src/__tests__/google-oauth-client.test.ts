@@ -153,6 +153,17 @@ describe("describeNangoSyncFailure", () => {
 });
 
 describe("client.getSettings", () => {
+  it("treats a null row like an empty row with or without service credentials", async () => {
+    const credentials = { clientId: "service-id", clientSecret: "service-secret" };
+    for (const integrationCredentials of [null, credentials]) {
+      installNangoStub({ integrationCredentials });
+      configRows.set("google_oauth", {});
+      const expected = await client.getSettings();
+      configRows.set("google_oauth", null);
+      expect(await client.getSettings()).toStrictEqual(expected);
+    }
+  });
+
   it("keeps the rotation when the mirror failed", async () => {
     installNangoStub({
       integrationCredentials: { clientId: "previous-id", clientSecret: "previous-secret" },
