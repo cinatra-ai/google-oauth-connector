@@ -190,7 +190,7 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
     requireNangoSystem().ensureNangoIntegration(input);
 
   function readStoredSettings(): GoogleOAuthStoredSettings {
-    return configuration(ctx).read<GoogleOAuthStoredSettings>(SETTINGS_KEY, {});
+    return configuration(ctx).read<GoogleOAuthStoredSettings | null>(SETTINGS_KEY, {}) ?? {};
   }
 
   function readNangoSyncMarker(): GoogleOAuthNangoSyncMarker | null {
