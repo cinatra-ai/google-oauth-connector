@@ -1,6 +1,6 @@
 // Dispatch-route entry for the Google OAuth connector setup page.
 //
-// The setup page uses the client installed by register(ctx), while the save action still uses the application’s provider.
+// The setup page and save action share the client installed by register(ctx).
 //
 // Per the extended connector setup-page spec (design/specs/app-connectors.html
 // §II — tabbed setup page; config how-to in a Help tab always last), this

@@ -21,6 +21,15 @@ type GoogleOAuthSettings = {
   redirectUri?: string;
 };
 
+const GOOGLE_SCOPES = [
+  "https://www.googleapis.com/auth/gmail.send",
+  "https://www.googleapis.com/auth/gmail.readonly",
+  "https://www.googleapis.com/auth/gmail.settings.basic",
+  "https://www.googleapis.com/auth/calendar.readonly",
+  "https://www.googleapis.com/auth/youtube.readonly",
+  "https://www.googleapis.com/auth/userinfo.email",
+].join(",");
+
 type NangoSyncFailureCode =
   | "secret-key-rejected"
   | "unreachable"
@@ -29,6 +38,52 @@ type NangoSyncFailureCode =
   | "service-not-configured"
   | "mirror-not-confirmed"
   | "unknown";
+
+const NANGO_UNREACHABLE_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+function readHttpStatus(error: unknown): number | null {
+  if (typeof error !== "object" || error === null) return null;
+  const candidate = error as {
+    response?: { status?: unknown };
+    status?: unknown;
+    statusCode?: unknown;
+  };
+  for (const value of [candidate.response?.status, candidate.status, candidate.statusCode]) {
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  }
+  return null;
+}
+
+function isNangoTransportFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.name === "AbortError" || error.name === "TimeoutError") return true;
+  const direct = (error as Error & { code?: unknown }).code;
+  const causal = (error as Error & { cause?: { code?: unknown } }).cause?.code;
+  if (typeof direct === "string" && NANGO_UNREACHABLE_CODES.has(direct)) return true;
+  if (typeof causal === "string" && NANGO_UNREACHABLE_CODES.has(causal)) return true;
+  return error instanceof TypeError && /fetch failed/i.test(error.message);
+}
+
+export function classifyNangoSyncFailure(error: unknown): NangoSyncFailureCode {
+  const status = readHttpStatus(error);
+  if (status === 401 || status === 403) return "secret-key-rejected";
+  if (status !== null && status >= 500) return "service-unavailable";
+  if (status !== null && status >= 400) return "request-rejected";
+  if (isNangoTransportFailure(error)) return "unreachable";
+  return "unknown";
+}
 
 const SAVED_LOCALLY_SUFFIX =
   "Your Google OAuth client ID and secret are saved on this instance — nothing was lost. " +
@@ -87,6 +142,15 @@ function nangoHoldsStoredClient(
     : nangoCredentials.clientSecret === stored.clientSecret;
 }
 
+function logNangoSyncFailure(error: unknown, code: NangoSyncFailureCode): void {
+  const status = readHttpStatus(error);
+  console.warn(
+    "[google-oauth-connection] the Google OAuth client was saved locally, but the " +
+      `connection-service (Nango) sync did not complete (cinatra#2545): code=${code}` +
+      (status === null ? "" : ` httpStatus=${status}`),
+  );
+}
+
 function isNangoSystemSurface(impl: unknown): impl is NangoSystemSurface {
   if (typeof impl !== "object" || impl === null) return false;
   const candidate = impl as Partial<NangoSystemSurface>;
@@ -122,6 +186,8 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
   const getNangoOAuthCallbackUrl = () => requireNangoSystem().getNangoOAuthCallbackUrl();
   const getPrimarySavedNangoConnection: NangoSystemSurface["getPrimarySavedNangoConnection"] =
     (connectorKey, options) => requireNangoSystem().getPrimarySavedNangoConnection(connectorKey, options);
+  const ensureNangoIntegration: NangoSystemSurface["ensureNangoIntegration"] = (input) =>
+    requireNangoSystem().ensureNangoIntegration(input);
 
   function readStoredSettings(): GoogleOAuthStoredSettings {
     return configuration(ctx).read<GoogleOAuthStoredSettings>(SETTINGS_KEY, {});
@@ -133,6 +199,14 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
       null,
     );
     return marker?.status === "failed" ? marker : null;
+  }
+
+  function clearGoogleOAuthNangoSyncMarker(): void {
+    configuration(ctx).delete(NANGO_SYNC_MARKER_KEY);
+  }
+
+  function writeStoredGoogleOAuthSettings(value: GoogleOAuthStoredSettings) {
+    configuration(ctx).write(SETTINGS_KEY, value);
   }
 
   async function resolveGoogleOAuthSettings() {
@@ -204,9 +278,103 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
     };
   }
 
+  async function saveGoogleOAuthSettings(input: {
+    clientId?: string;
+    clientSecret?: string;
+    redirectUri?: string;
+  }) {
+    const current = await getGoogleOAuthSettings();
+    const normalizedRedirectUri = input.redirectUri?.trim() || current.redirectUri || getNangoOAuthCallbackUrl();
+    const nextSettings: GoogleOAuthSettings = {
+      clientId: input.clientId?.trim() || current.clientId,
+      clientSecret: input.clientSecret?.trim() || current.clientSecret,
+      redirectUri: normalizedRedirectUri,
+    };
+    const attempt: GoogleOAuthStoredSettings = {
+      redirectUri: nextSettings.redirectUri,
+      clientId: nextSettings.clientId,
+      clientSecret: nextSettings.clientSecret,
+    };
+    writeStoredGoogleOAuthSettings(attempt);
+
+    finalizeNangoSyncMarker(attempt, await mirrorGoogleOAuthClient(nextSettings));
+    return nextSettings;
+  }
+
+  function finalizeNangoSyncMarker(
+    attempt: GoogleOAuthStoredSettings,
+    failureCode: NangoSyncFailureCode | null,
+  ): void {
+    // Only the stored values are compared. Overlapping saves with identical values can overwrite each other’s marker.
+    const currentRow = readStoredSettings();
+    if (
+      currentRow.clientId !== attempt.clientId ||
+      currentRow.clientSecret !== attempt.clientSecret ||
+      currentRow.redirectUri !== attempt.redirectUri
+    ) {
+      return;
+    }
+    if (failureCode) {
+      configuration(ctx).write(NANGO_SYNC_MARKER_KEY, {
+        status: "failed",
+        code: failureCode,
+        at: new Date().toISOString(),
+      } satisfies GoogleOAuthNangoSyncMarker);
+    } else {
+      clearGoogleOAuthNangoSyncMarker();
+    }
+  }
+
+  async function mirrorGoogleOAuthClient(
+    settings: GoogleOAuthSettings,
+  ): Promise<NangoSyncFailureCode | null> {
+    if (!settings.clientId || !settings.clientSecret) return null;
+
+    let outcome: unknown;
+    try {
+      outcome = await ensureNangoIntegration({
+        provider: "google",
+        providerConfigKey: requireNangoSystem().providerConfigKeys.googleOAuth,
+        displayName: "Cinatra Google OAuth",
+        credentials: {
+          type: "OAUTH2",
+          client_id: settings.clientId,
+          client_secret: settings.clientSecret,
+          scopes: GOOGLE_SCOPES,
+        },
+      });
+    } catch (error) {
+      const code = classifyNangoSyncFailure(error);
+      logNangoSyncFailure(error, code);
+      return code;
+    }
+
+    if (outcome === null) return "service-not-configured";
+
+    const nangoSystem = getNangoSystem();
+    if (!nangoSystem) return "service-not-configured";
+    let mirrored: { clientId?: string; clientSecret?: string } | null = null;
+    try {
+      mirrored = await nangoSystem.getNangoOAuth2IntegrationCredentials(
+        nangoSystem.providerConfigKeys.googleOAuth,
+      );
+    } catch (error) {
+      const code = classifyNangoSyncFailure(error);
+      logNangoSyncFailure(error, code);
+      return code;
+    }
+    return nangoHoldsStoredClient(
+      { clientId: settings.clientId, clientSecret: settings.clientSecret },
+      mirrored,
+    )
+      ? null
+      : "mirror-not-confirmed";
+  }
+
   return {
     getSettings: getGoogleOAuthSettings,
     getStatus: getGoogleOAuthStatus,
     getOAuthCallbackUrl: getNangoOAuthCallbackUrl,
+    saveSettings: saveGoogleOAuthSettings,
   };
 }
