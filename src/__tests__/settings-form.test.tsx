@@ -90,15 +90,30 @@ async function renderAndSubmit(
   return container;
 }
 
+const typed = { clientId: " other ", clientSecret: " typed-secret " };
+const failed = "Unable to save the Google OAuth connection.";
+const unreadable = "The setup status could not be read. Reload the page to check it.";
+
+async function submitAndCheckInput(keepInput: boolean) {
+  const container = await renderAndSubmit(typed);
+  expect(addNotification).toHaveBeenCalledTimes(1);
+  for (const [name, value] of Object.entries(typed)) {
+    const field = container.querySelector<HTMLInputElement>(`input[name="${name}"]`);
+    expect(field?.value).toBe(keepInput ? value : "");
+  }
+  expect(container.querySelector('[data-google-oauth-saved-state="rejected"]') !== null).toBe(keepInput);
+}
+
+const errorNotice = (body: string) => ({ title: "Google OAuth save failed", kind: "error", body });
+
 describe("GoogleOAuthSettingsForm server-action rejection", () => {
   it("shows the friendly operation-specific notification when the action rejects with a prod-masked Error", async () => {
     vi.mocked(saveGoogleOAuthConnectionAction).mockRejectedValueOnce(
       new Error(PROD_MASKED_MESSAGE),
     );
 
-    await renderAndSubmit();
+    await submitAndCheckInput(true);
 
-    expect(addNotification).toHaveBeenCalledTimes(1);
     expect(addNotification).toHaveBeenCalledWith({
       title: "Google OAuth save failed",
       body: "Unable to save the Google OAuth connection.",
@@ -119,9 +134,8 @@ describe("GoogleOAuthSettingsForm server-action rejection", () => {
       status: "connected",
     });
 
-    await renderAndSubmit();
+    await submitAndCheckInput(false);
 
-    expect(addNotification).toHaveBeenCalledTimes(1);
     expect(addNotification).toHaveBeenCalledWith({
       title: "Google OAuth connection saved",
       body: "Google OAuth settings have been updated.",
@@ -137,9 +151,8 @@ describe("GoogleOAuthSettingsForm server-action rejection", () => {
       status: "incomplete",
     });
 
-    await renderAndSubmit();
+    await submitAndCheckInput(false);
 
-    expect(addNotification).toHaveBeenCalledTimes(1);
     const notification = addNotification.mock.calls[0][0] as {
       title: string;
       body: string;
@@ -153,43 +166,30 @@ describe("GoogleOAuthSettingsForm server-action rejection", () => {
     expect(notification.body).toContain("stored");
     expect(notification.body).toContain("setup panel");
   });
+});
 
-  it("keeps what the operator typed when the save is rejected", async () => {
-    vi.mocked(saveGoogleOAuthConnectionAction).mockRejectedValueOnce(
-      new Error("Unable to save the Google OAuth connection."),
-    );
+describe.each([
+  ["both-required", "Type both the client ID and the client secret."],
+  ["id-mismatch", "This client ID is not the saved one. Type its client secret too, or reload the page to see the saved client ID."],
+  ["failed", failed],
+] as const)("refusal %s", (refusal, body) => {
+  it.each(["connected", "incomplete", "not_connected", "unreadable"] as const)(
+    "keeps typed values with status %s", async status => {
+      vi.mocked(saveGoogleOAuthConnectionAction).mockResolvedValueOnce({ refusal, status });
+      await submitAndCheckInput(true);
+      expect(addNotification).toHaveBeenCalledWith(errorNotice(status === "unreadable" ? `${body} ${unreadable}` : body));
+    },
+  );
+});
 
-    const container = await renderAndSubmit({
-      clientId: "typed.apps.googleusercontent.com",
-      clientSecret: "typed-secret",
-    });
+it("keeps typed values if the stored client disappeared", async () => {
+  vi.mocked(saveGoogleOAuthConnectionAction).mockResolvedValueOnce({ status: "not_connected" });
+  await submitAndCheckInput(true);
+  expect(addNotification).toHaveBeenCalledWith(errorNotice(failed));
+});
 
-    // Nothing was stored, so these values are the only copy that exists — the
-    // form must not clear them the way a settled form action otherwise would.
-    expect(container.querySelector<HTMLInputElement>('input[name="clientId"]')?.value).toBe(
-      "typed.apps.googleusercontent.com",
-    );
-    expect(container.querySelector<HTMLInputElement>('input[name="clientSecret"]')?.value).toBe(
-      "typed-secret",
-    );
-    // …and it says plainly that what is on screen was not stored.
-    expect(
-      container
-        .querySelector("[data-google-oauth-saved-state]")
-        ?.getAttribute("data-google-oauth-saved-state"),
-    ).toBe("rejected");
-  });
-
-  it("still reports a plain success when the status read-back yielded nothing", async () => {
-    // The action swallows a post-save status read failure so a landed save is
-    // never reported as failed; the toast falls back to the success copy.
-    vi.mocked(saveGoogleOAuthConnectionAction).mockResolvedValueOnce({
-      status: undefined,
-    });
-
-    await renderAndSubmit();
-
-    expect(addNotification).toHaveBeenCalledTimes(1);
-    expect(addNotification.mock.calls[0][0]).toMatchObject({ kind: "success" });
-  });
+it("warns when the saved setup cannot be read", async () => {
+  vi.mocked(saveGoogleOAuthConnectionAction).mockResolvedValueOnce({ status: "unreadable" });
+  await submitAndCheckInput(false);
+  expect(addNotification).toHaveBeenCalledWith({ title: "Google OAuth saved", kind: "warning", body: unreadable });
 });

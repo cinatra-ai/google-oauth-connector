@@ -2,14 +2,16 @@
 // memory.
 
 import { readFileSync } from "node:fs";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionHostContext, SignInClientProvider } from "@cinatra-ai/sdk-extensions";
+import { getGoogleOAuthDeps } from "../deps";
 
 const PACKAGE_NAME = "@cinatra-ai/google-oauth-connector";
 const CLIENT = { clientId: "ID_SENTINEL", clientSecret: "SECRET_SENTINEL" };
 
 let row: unknown;
 let readFails: boolean;
+let failingCapability: string | undefined;
 let lookups: string[];
 let providers: Map<string, { packageName: string; impl: unknown }>;
 let ctx: ExtensionHostContext;
@@ -17,6 +19,7 @@ let ctx: ExtensionHostContext;
 beforeEach(() => {
   row = undefined;
   readFails = false;
+  failingCapability = undefined;
   lookups = [];
   const config = {
     read: (id: string, fallback: unknown) => {
@@ -32,6 +35,7 @@ beforeEach(() => {
         return [providers.get(id)].filter(Boolean);
       },
       registerProvider: (id: string, provider: { packageName: string; impl: unknown }) => {
+        if (id === failingCapability) throw new Error("registration failed");
         providers.set(id, provider);
       },
     },
@@ -54,6 +58,32 @@ async function activate() {
 }
 
 describe("the server entry", () => {
+  it.each(["sign-in-client", "connection-configuration-presence"])(
+    "stays inactive when registering %s fails", async (capability) => {
+      vi.stubGlobal(Symbol.for("@cinatra-ai/google-oauth-connector:deps/v1"), undefined);
+      try {
+        failingCapability = capability;
+        await expect(activate()).rejects.toThrow("registration failed");
+        expect(getGoogleOAuthDeps).toThrow("not active");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  // The setup page must keep serving the settings from the last successful activation.
+  it("keeps the first client when a second registration fails", async () => {
+    row = CLIENT;
+    await activate();
+    const first = getGoogleOAuthDeps();
+    failingCapability = "connection-configuration-presence";
+    await expect(activate()).rejects.toThrow("registration failed");
+    expect(getGoogleOAuthDeps()).toBe(first);
+    expect((await getGoogleOAuthDeps().getSetup()).administration).toEqual({
+      clientId: CLIENT.clientId, clientSecretSet: true,
+    });
+  });
+
   // Breaks when activation reads a service that is registered later.
   it("looks nothing up while it registers", async () => {
     await activate();
@@ -108,6 +138,25 @@ describe("the stored client", () => {
     expect(await presence.readPresence()).toEqual({ state: "present" });
     row = { clientId: "id-2", clientSecret: "secret-2" };
     expect(await signIn.readClient()).toEqual({ clientId: "id-2", clientSecret: "secret-2" });
+    row = undefined;
+    expect(await presence.readPresence()).toEqual({ state: "absent" });
+    expect(await signIn.readClient()).toBeNull();
+  });
+
+  it("uses a replacement configuration provider on both paths", async () => {
+    row = CLIENT;
+    const { signIn, presence } = await activate();
+    expect(await signIn.readClient()).toEqual(CLIENT);
+    expect(await presence.readPresence()).toEqual({ state: "present" });
+    const replacement = { clientId: "other", clientSecret: "new" };
+    let reads = 0;
+    providers.set("@cinatra-ai/host:connector-config", {
+      packageName: "@cinatra-ai/host",
+      impl: { read: () => { reads++; return replacement; } },
+    });
+    expect(await presence.readPresence()).toEqual({ state: "present" });
+    expect(reads).toBe(1);
+    expect(await signIn.readClient()).toEqual(replacement);
   });
 
   // Breaks when an answer that is not known reads as "no client".
