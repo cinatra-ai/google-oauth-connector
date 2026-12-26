@@ -335,7 +335,7 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
         return {};
       }
       if (clientSecret) return { refusal: "both-required" };
-      if (clientId && clientId !== settings.clientId) return { refusal: "id-mismatch" };
+      if (clientId && clientId !== settings.clientId?.trim()) return { refusal: "id-mismatch" };
       const stored = readStoredClient(ctx, settings);
       if (!stored) return { refusal: "both-required" };
       await copy(stored);

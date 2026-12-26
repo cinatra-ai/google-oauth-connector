@@ -53,20 +53,6 @@ export async function saveGoogleOAuthConnectionAction(formData: FormData) {
     refusal = "failed";
   }
 
-  // A refresh failure cannot undo the write. Refresh each route independently.
-  for (const path of [SETUP_PATH, CONNECTORS_INDEX_PATH]) {
-    try {
-      revalidatePath(path);
-    } catch (error) {
-      // The page still re-reads on the next full load; only the immediate
-      // in-place refresh of THIS path is lost.
-      console.error("[connector-google-oauth] post-save revalidate failed", {
-        path,
-        threw: describeThrownShape(error),
-      });
-    }
-  }
-
   let status: GoogleOAuthStatus["status"] | "unreadable";
   try {
     status = (await getGoogleOAuthDeps().getSetup()).status.status;
@@ -75,6 +61,21 @@ export async function saveGoogleOAuthConnectionAction(formData: FormData) {
       threw: describeThrownShape(error),
     });
     status = "unreadable";
+  }
+
+  // Keep the form and its message in place if the save or setup read failed.
+  if (!refusal && status !== "unreadable") {
+    // A refresh failure cannot undo the write. Refresh each route independently.
+    for (const path of [SETUP_PATH, CONNECTORS_INDEX_PATH]) {
+      try {
+        revalidatePath(path);
+      } catch (error) {
+        console.error("[connector-google-oauth] post-save revalidate failed", {
+          path,
+          threw: describeThrownShape(error),
+        });
+      }
+    }
   }
   return refusal ? { refusal, status } : { status };
 }

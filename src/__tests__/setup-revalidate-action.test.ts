@@ -93,14 +93,17 @@ async function save(fields: Record<string, string>) {
   const setup = vi.mocked(getGoogleOAuthDeps().getSetup);
   setup.mockClear();
   const result = await saveGoogleOAuthConnectionAction(formDataOf(fields));
-  expect(revalidatePath.mock.calls).toEqual([[SETUP_PATH], ["/connectors"]]);
   expect(setup).toHaveBeenCalledTimes(1);
-  // A failed store read rejects the page itself. Only the action has a fallback.
-  const pageStatus = await page().then(props => props.status.status, error => {
-    expect(error).toBe(storeError);
-    return "unreadable";
-  });
-  expect(result.status).toBe(pageStatus);
+  const refresh = !result.refusal && result.status !== "unreadable";
+  expect(revalidatePath.mock.calls).toEqual(refresh ? [[SETUP_PATH], ["/connectors"]] : []);
+  if (refresh) expect(setup).toHaveBeenCalledBefore(revalidatePath);
+
+  // Render the refreshed page, or check what a separate load would see.
+  if (result.status === "unreadable") {
+    await expect(page()).rejects.toBe(storeError);
+  } else {
+    expect((await page()).status.status).toBe(result.status);
+  }
   setup.mockClear();
   revalidatePath.mockClear();
   return result;
@@ -148,6 +151,17 @@ it.each([" ", " a "])("retries %j without rewriting the client", async (clientId
   expect(held).toEqual(A);
 });
 
+it("retries the ID shown on the page without trimming the stored pair", async () => {
+  const stored = { clientId: " a ", clientSecret: " first " };
+  rows.set(key, stored);
+  const { clientId } = (await page()).administration;
+  expect(clientId).toBe(stored.clientId);
+  expect(await save({ clientId, clientSecret: "" })).toEqual({ status: "connected" });
+  expect(held).toEqual(stored);
+  expect(rows.get(key)).toBe(stored);
+  expect(config.write).not.toHaveBeenCalledWith(key, expect.anything());
+});
+
 it.each([
   ["", "", null, "both-required", "not_connected"],
   ["a", " ", { clientId: "a" }, "both-required", "incomplete"],
@@ -182,15 +196,17 @@ it("reports the previous client after a write fails and allows another save", as
   expect(held).toEqual(B);
 });
 
-it("reports unreadable when the store fails after the write", async () => {
+it("skips refresh after a failed post-write read and refreshes on the next save", async () => {
   const read = config.read;
-  vi.spyOn(config, "read").mockImplementation((id, fallback) => {
+  const failedRead = vi.spyOn(config, "read").mockImplementation((id, fallback) => {
     if (rows.has(key)) throw storeError;
     return read(id, fallback);
   });
   expect(await save(A)).toEqual({ status: "unreadable" });
   expect(held).toEqual(A);
   expect(console.error).toHaveBeenCalledWith(expect.any(String), { threw: "error" });
+  failedRead.mockRestore();
+  expect(await save(B)).toEqual({ status: "connected" });
 });
 
 it("reports both failures if even the initial read fails", async () => {
@@ -320,18 +336,24 @@ it.each(["mismatch", "unreadable"])("treats a failed marker read as absent on %s
 
 const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
 const never = () => new Promise<never>(() => {});
-it.each(["getPrimarySavedNangoConnection", "getNangoOAuthCallbackUrl", "getNangoOAuth2IntegrationCredentials"] as const)(
-  "renders the setup page after ten seconds of silence from %s", async (read) => {
+it.each([
+  ["getPrimarySavedNangoConnection", "connected"],
+  ["getNangoOAuthCallbackUrl", "connected"],
+  ["getNangoOAuth2IntegrationCredentials", "incomplete"],
+] as const)(
+  "renders the setup page after ten seconds of silence from %s", async (read, status) => {
     vi.useFakeTimers();
     rows.set(key, A);
+    held = A;
     if (read === "getNangoOAuth2IntegrationCredentials") service[read].mockImplementationOnce(never);
     else vi.spyOn(service, read).mockImplementationOnce(never);
     const done = vi.fn();
-    void page().then(done);
+    void page().then(props => done(props.status.status));
     await tick(9999);
     expect(done).not.toHaveBeenCalled();
     await tick(1);
     expect(done).toHaveBeenCalledTimes(1);
+    expect(done).toHaveBeenCalledWith(status);
   },
 );
 
