@@ -180,16 +180,14 @@ describe("GoogleOAuthSettingsForm server-action rejection", () => {
     ).toBe("rejected");
   });
 
-  it("still reports a plain success when the status read-back yielded nothing", async () => {
-    // The action swallows a post-save status read failure so a landed save is
-    // never reported as failed; the toast falls back to the success copy.
-    vi.mocked(saveGoogleOAuthConnectionAction).mockResolvedValueOnce({
-      status: undefined,
-    });
-
-    await renderAndSubmit();
-
-    expect(addNotification).toHaveBeenCalledTimes(1);
-    expect(addNotification.mock.calls[0][0]).toMatchObject({ kind: "success" });
+  it.each([
+    ["both-required", "Type both the client ID and the client secret.", "", "typed-secret"],
+    ["id-mismatch", "This client ID is not the saved one. Type its client secret too, or reload the page to see the saved client ID.", " other ", ""],
+  ] as const)("shows %s and preserves the exact input", async (refusal, body, clientId, clientSecret) => {
+    vi.mocked(saveGoogleOAuthConnectionAction).mockResolvedValueOnce({ refusal });
+    const container = await renderAndSubmit({ clientId, clientSecret });
+    expect(addNotification).toHaveBeenCalledWith({ title: "Google OAuth save failed", kind: "error", body });
+    expect(container.querySelector<HTMLInputElement>('input[name="clientId"]')?.value).toBe(clientId);
+    expect(container.querySelector<HTMLInputElement>('input[name="clientSecret"]')?.value).toBe(clientSecret);
   });
 });

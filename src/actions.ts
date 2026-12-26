@@ -1,25 +1,9 @@
 "use server";
 
-// Google OAuth connection server action — relocated from the central host hub
-// into the connector itself (SDK-only decouple). Gated by the SDK's
-// `requireExtensionAction(pkg, "manage")` rather than a host
-// `requireAdminSession` — "manage" on this connector is the right authority
-// (org_owner/org_admin/platform_admin, fail-closed) and keeps the connector
-// free of `@/lib/auth-session`.
-//
-// The concrete `saveSettings` impl lives in the HOST runtime package
-// (`@cinatra-ai/google-oauth-connection`, under `packages/`), reachable only
-// host-side — this server action runs in a separate bundle with no `ctx`, so it
-// resolves the impl through the SDK's host-injected
-// `requireGoogleOAuthConnectionProvider()` DI slot, bound by the host at boot
-// (`src/lib/register-google-oauth-provider.ts` → `setGoogleOAuthConnectionProvider`).
-
 import { z } from "zod";
 import { revalidatePath } from "next/cache";
-import {
-  requireExtensionAction,
-  requireGoogleOAuthConnectionProvider,
-} from "@cinatra-ai/sdk-extensions";
+import { requireExtensionAction } from "@cinatra-ai/sdk-extensions";
+import { getGoogleOAuthDeps } from "./deps";
 
 const googleOAuthConnectorSchema = z.object({
   clientId: z.string().optional(),
@@ -58,46 +42,19 @@ export async function saveGoogleOAuthConnectionAction(formData: FormData) {
     clientId: formData.get("clientId") ?? undefined,
     clientSecret: formData.get("clientSecret") ?? undefined,
   });
+  let result;
   try {
-    // saveSettings honours the "leave blank to keep the saved value" contract
-    // (blank inputs merge with the current saved values), so pass the optional
-    // values straight through.
-    await requireGoogleOAuthConnectionProvider().saveSettings({
-      clientId: parsed.clientId,
-      clientSecret: parsed.clientSecret,
-    });
+    result = await getGoogleOAuthDeps().saveSettings(parsed);
   } catch (error) {
-    // Never re-throw the provider's own message. `saveSettings` reaches the
-    // connection service, so its error text is untrusted — an HTTP error body
-    // can echo back what was sent, including the client secret — and Next.js
-    // replaces a thrown Server Action message with a generic blurb only in a
-    // PRODUCTION build; a development build serializes the real message to the
-    // browser. Nothing is lost by dropping it: the form shows static copy for a
-    // failed save either way (`settings-form.tsx`). Same rail cinatra#2552 set
-    // server-side — the provider already logs its OWN classified failure code
-    // there, so this line only has to mark which call failed.
     console.error("[connector-google-oauth] saveGoogleOAuthConnectionAction failed", {
       threw: describeThrownShape(error),
     });
     throw new Error("Unable to save the Google OAuth connection.");
   }
 
-  // The save has LANDED. Refresh the server-rendered setup route so the panel
-  // re-reads the STORED configuration and status instead of re-rendering its
-  // pre-save props (google-oauth-connector#57). Without this the action returns
-  // no revalidation, the RSC tree the browser holds stays the pre-save one, and
-  // React 19's post-action `<form>` reset restores the client-id input to its
-  // now-stale empty `defaultValue` — the "save cleared my fields" report. It
-  // also drops the client Router Cache entry, so a soft nav back to the page
-  // shows the saved state too.
-  //
-  // Guarded for the same reason the status read-back below is: once the save has
-  // landed, NOTHING after it may reject. The caller treats a rejection as "your
-  // values were not stored" and puts the operator's typed values back for a
-  // retry — which would be a lie about a save that did land, and would invite a
-  // pointless second write.
-  // Guarded per path: the two are independent surfaces, so one failing must not
-  // cost the other its refresh.
+  if (result.refusal) return result;
+
+  // A refresh failure cannot undo the write. Refresh each route independently.
   for (const path of [SETUP_PATH, CONNECTORS_INDEX_PATH]) {
     try {
       revalidatePath(path);
@@ -111,27 +68,5 @@ export async function saveGoogleOAuthConnectionAction(formData: FormData) {
     }
   }
 
-  // Read the resulting status back through the SAME facade the setup page
-  // renders from, so the toast can be honest about a save that persisted but
-  // could not be mirrored to the connection service — cinatra#2552 made that
-  // path DEGRADE (status "incomplete" + a classified explanation) instead of
-  // throwing, so a bare "saved" toast would now be the only thing an operator
-  // sees at the moment the mirror fails.
-  //
-  // Only the classified ENUM crosses this boundary. `status.detail` is
-  // server-rendered into the panel by the revalidated render and is never
-  // serialized to the browser through here, so no provider-influenced text can
-  // ride out on the action result.
-  let status: "connected" | "incomplete" | "not_connected" | undefined;
-  try {
-    status = (await requireGoogleOAuthConnectionProvider().getStatus()).status;
-  } catch (error) {
-    // A read-back failure must never turn a landed save into a reported
-    // failure. The revalidated render owns the durable state either way; the
-    // toast just falls back to the plain success copy.
-    console.error("[connector-google-oauth] post-save status read-back failed", {
-      threw: describeThrownShape(error),
-    });
-  }
-  return { status };
+  return result;
 }

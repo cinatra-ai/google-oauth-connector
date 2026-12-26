@@ -108,6 +108,25 @@ describe("the stored client", () => {
     expect(await presence.readPresence()).toEqual({ state: "present" });
     row = { clientId: "id-2", clientSecret: "secret-2" };
     expect(await signIn.readClient()).toEqual({ clientId: "id-2", clientSecret: "secret-2" });
+    row = undefined;
+    expect(await presence.readPresence()).toEqual({ state: "absent" });
+    expect(await signIn.readClient()).toBeNull();
+  });
+
+  it("uses a replacement configuration provider on both paths", async () => {
+    row = CLIENT;
+    const { signIn, presence } = await activate();
+    expect(await signIn.readClient()).toEqual(CLIENT);
+    expect(await presence.readPresence()).toEqual({ state: "present" });
+    const replacement = { clientId: "other", clientSecret: "new" };
+    let reads = 0;
+    providers.set("@cinatra-ai/host:connector-config", {
+      packageName: "@cinatra-ai/host",
+      impl: { read: () => { reads++; return replacement; } },
+    });
+    expect(await presence.readPresence()).toEqual({ state: "present" });
+    expect(reads).toBe(1);
+    expect(await signIn.readClient()).toEqual(replacement);
   });
 
   // Breaks when an answer that is not known reads as "no client".

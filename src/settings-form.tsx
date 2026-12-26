@@ -11,9 +11,9 @@ import {
 type GoogleOAuthSettingsFormProps = {
   administration: {
     clientId?: string;
-    // Write-only: the client SECRET value is never sent to the browser. The host
+    // Write-only: the client SECRET value is never sent to the browser. The connector
     // only tells the form whether a secret is already stored, so it can show a
-    // "saved" affordance. Submitting a blank secret keeps the stored value.
+    // "saved" affordance. A retry copies the saved pair.
     clientSecretSet?: boolean;
   };
   status: {
@@ -51,17 +51,25 @@ export function GoogleOAuthSettingsForm({
   const [rejectedInput, setRejectedInput] = useState<GoogleOAuthRejectedInput | null>(null);
 
   async function handleSubmit(formData: FormData) {
+    function reject(body: string) {
+      setRejectedInput((previous) => ({
+        attempt: (previous?.attempt ?? 0) + 1,
+        clientId: String(formData.get("clientId") ?? ""),
+        clientSecret: String(formData.get("clientSecret") ?? ""),
+      }));
+      addNotification({ title: "Google OAuth save failed", body, kind: "error" });
+    }
+
     try {
       const result = await saveGoogleOAuthConnectionAction(formData);
+      if (result.refusal) {
+        reject(result.refusal === "id-mismatch"
+          ? "This client ID is not the saved one. Type its client secret too, or reload the page to see the saved client ID."
+          : "Type both the client ID and the client secret.");
+        return;
+      }
       setRejectedInput(null);
-      // cinatra#2552 made a save that persists locally but cannot be mirrored
-      // to the connection service DEGRADE (status "incomplete") instead of
-      // throwing. A plain success toast would be the only thing the operator
-      // sees at that moment, so say what actually happened and point at the
-      // panel, which now carries the classified cause and the recourse. The
-      // action deliberately returns only this enum — the explanation text is
-      // server-rendered, never serialized through the action result.
-      if (result?.status === "incomplete") {
+      if (result.status === "incomplete") {
         addNotification({
           title: "Google OAuth saved — setup incomplete",
           body: "The client values are stored. The setup panel explains what is still missing.",
@@ -75,21 +83,7 @@ export function GoogleOAuthSettingsForm({
         kind: "success",
       });
     } catch {
-      // The action deliberately throws a static connector-owned message (the
-      // provider's own text is untrusted and never leaves the server), so there
-      // is nothing here worth reading — show the friendly operation-specific
-      // copy unconditionally. In a Next.js production build the message would
-      // have been replaced by the framework's masking blurb anyway.
-      setRejectedInput((previous) => ({
-        attempt: (previous?.attempt ?? 0) + 1,
-        clientId: String(formData.get("clientId") ?? ""),
-        clientSecret: String(formData.get("clientSecret") ?? ""),
-      }));
-      addNotification({
-        title: "Google OAuth save failed",
-        body: "Unable to save the Google OAuth connection.",
-        kind: "error",
-      });
+      reject("Unable to save the Google OAuth connection.");
     }
   }
 

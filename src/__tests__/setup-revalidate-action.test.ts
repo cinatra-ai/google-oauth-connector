@@ -1,41 +1,13 @@
-/**
- * Post-save refresh contract for `saveGoogleOAuthConnectionAction`
- * (google-oauth-connector#57).
- *
- * The reported defect: a successful save toasts, the form fields go empty, and
- * nothing on the page says a configuration is stored. The save itself was
- * always fine — navigating back to the page showed the saved values — so the
- * missing piece is the REFRESH. The action never revalidated its own route, so
- * the RSC tree the browser holds stayed the pre-save one and React 19's
- * post-action `<form>` reset restored the client-id input to a stale empty
- * `defaultValue`.
- *
- * These pins cover the action's half of the fix:
- *   - the setup route (and the connectors grid that renders the same status) is
- *     revalidated after — and only after — the save lands;
- *   - the revalidated path is the SAME literal `./index.ts` publishes as
- *     `settingsHref`, so a future route rename cannot leave a revalidate
- *     pointing at a path that no longer exists;
- *   - the status is read BACK through the host facade so the caller can tell a
- *     clean save from the cinatra#2552 degraded one, and a read-back failure
- *     never turns a landed save into a reported failure;
- *   - no secret and no provider-supplied text rides out on the result.
- */
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { ExtensionHostContext } from "@cinatra-ai/sdk-extensions";
+import { register } from "../register";
+import setupPage from "../setup-page";
+
 const revalidatePath = vi.fn((_path: string) => {});
 const requireExtensionAction = vi.fn(async (_packageId: string, _action: string) => {});
-
-type Provider = {
-  getSettings: ReturnType<typeof vi.fn>;
-  getStatus: ReturnType<typeof vi.fn>;
-  getOAuthCallbackUrl: ReturnType<typeof vi.fn>;
-  saveSettings: ReturnType<typeof vi.fn>;
-};
-
-let provider: Provider;
 
 vi.mock("next/cache", () => ({
   revalidatePath: (path: string) => revalidatePath(path),
@@ -44,10 +16,22 @@ vi.mock("next/cache", () => ({
 vi.mock("@cinatra-ai/sdk-extensions", () => ({
   requireExtensionAction: (packageId: string, action: string) =>
     requireExtensionAction(packageId, action),
-  requireGoogleOAuthConnectionProvider: () => provider,
+  // On the old implementation these answers fail the result assertions.
+  requireGoogleOAuthConnectionProvider: () => ({
+    saveSettings: async () => {},
+    getSettings: () => ({}),
+    getStatus: () => ({ status: "host" }),
+    getOAuthCallbackUrl: () => undefined,
+  }),
 }));
 
 import { saveGoogleOAuthConnectionAction } from "../actions";
+
+vi.mock("@cinatra-ai/sdk-ui/connector-setup-page", () => ({ ConnectorSetupPage: "main" }));
+vi.mock("@cinatra-ai/sdk-ui/tabs", () => ({
+  Tabs: "div", TabsListRow: "div", TabsTrigger: "button", TabsContent: "section",
+}));
+vi.mock("../settings-form", () => ({ GoogleOAuthSettingsForm: "form" }));
 
 const SETUP_PATH = "/connectors/cinatra-ai/google-oauth-connector/setup";
 
@@ -56,183 +40,6 @@ function formDataOf(fields: Record<string, string>): FormData {
   for (const [key, value] of Object.entries(fields)) formData.set(key, value);
   return formData;
 }
-
-function stubProvider(over: Partial<Provider> = {}): Provider {
-  return {
-    getSettings: vi.fn(async () => ({ clientId: "stored-client-id", clientSecret: "stored-secret" })),
-    getStatus: vi.fn(async () => ({ status: "connected" as const, detail: "Google OAuth is configured for Cinatra." })),
-    getOAuthCallbackUrl: vi.fn(() => "https://nango.example/oauth/callback"),
-    saveSettings: vi.fn(async () => ({ clientId: "stored-client-id", clientSecret: "stored-secret" })),
-    ...over,
-  } as Provider;
-}
-
-let consoleError: ReturnType<typeof vi.spyOn>;
-
-beforeEach(() => {
-  vi.clearAllMocks();
-  provider = stubProvider();
-  consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
-});
-
-afterEach(() => {
-  consoleError.mockRestore();
-});
-
-describe("saveGoogleOAuthConnectionAction — post-save refresh (#57)", () => {
-  it("revalidates the connector setup route after the save lands", async () => {
-    await saveGoogleOAuthConnectionAction(formDataOf({ clientId: "abc.apps.googleusercontent.com", clientSecret: "s3cret" }));
-
-    expect(provider.saveSettings).toHaveBeenCalledWith({
-      clientId: "abc.apps.googleusercontent.com",
-      clientSecret: "s3cret",
-    });
-    expect(revalidatePath).toHaveBeenCalledWith(SETUP_PATH);
-  });
-
-  it("also revalidates the connectors grid, which renders the same connection status", async () => {
-    await saveGoogleOAuthConnectionAction(formDataOf({ clientId: "abc" }));
-    expect(revalidatePath).toHaveBeenCalledWith("/connectors");
-  });
-
-  it("revalidates AFTER the save, never on a save that threw", async () => {
-    provider = stubProvider({
-      saveSettings: vi.fn(async () => {
-        throw new Error("write failed");
-      }),
-    });
-
-    await expect(
-      saveGoogleOAuthConnectionAction(formDataOf({ clientId: "abc" })),
-    ).rejects.toThrow();
-    expect(revalidatePath).not.toHaveBeenCalled();
-  });
-
-  it("re-throws connector-owned copy, never the provider's own error text", async () => {
-    // `saveSettings` reaches the connection service, so its message is
-    // untrusted (an HTTP error body can echo back what was sent). Next.js masks
-    // a thrown Server Action message only in a PRODUCTION build — a dev build
-    // serializes the real one to the browser — so it must never be the
-    // provider's to begin with.
-    provider = stubProvider({
-      saveSettings: vi.fn(async () => {
-        throw new Error('Request failed with status code 401: {"sent":{"client_secret":"s3cret"}}');
-      }),
-    });
-
-    const thrown = await saveGoogleOAuthConnectionAction(
-      formDataOf({ clientId: "abc", clientSecret: "s3cret" }),
-    ).catch((error: unknown) => error);
-
-    expect(thrown).toBeInstanceOf(Error);
-    expect((thrown as Error).message).toBe("Unable to save the Google OAuth connection.");
-    expect((thrown as Error).message).not.toContain("s3cret");
-    expect((thrown as Error).message).not.toContain("status code 401");
-
-    // The logged payload IS the closed shape — asserted directly, so a future
-    // change that smuggles `error.message` in under another key still fails.
-    expect(consoleError).toHaveBeenCalledWith(expect.any(String), { threw: "error" });
-    const logged = JSON.stringify(consoleError.mock.calls);
-    expect(logged).not.toContain("s3cret");
-    expect(logged).not.toContain("status code 401");
-  });
-
-  it("logs no provider text even when the error's NAME carries it", async () => {
-    // `Error.name` is writable, so a provider that echoes the request back can
-    // put the submitted secret there just as easily as in `message`.
-    provider = stubProvider({
-      saveSettings: vi.fn(async () => {
-        const error = new Error("safe");
-        error.name = "AxiosError client_secret=s3cret";
-        throw error;
-      }),
-    });
-
-    await expect(
-      saveGoogleOAuthConnectionAction(formDataOf({ clientId: "abc", clientSecret: "s3cret" })),
-    ).rejects.toThrow("Unable to save the Google OAuth connection.");
-
-    expect(JSON.stringify(consoleError.mock.calls)).not.toContain("s3cret");
-  });
-
-  it("does not reject a LANDED save when the revalidate throws", async () => {
-    // Everything after the save must degrade. The caller reads a rejection as
-    // "nothing was stored" and offers the typed values back for a retry, which
-    // would be a lie about a save that landed.
-    revalidatePath.mockImplementationOnce(() => {
-      throw new Error("revalidate is unavailable in this context");
-    });
-
-    const result = await saveGoogleOAuthConnectionAction(formDataOf({ clientId: "abc" }));
-
-    expect(provider.saveSettings).toHaveBeenCalled();
-    expect(result.status).toBe("connected");
-    expect(JSON.stringify(consoleError.mock.calls)).toContain("revalidate failed");
-    // The second surface is independent — it still gets its refresh.
-    expect(revalidatePath).toHaveBeenCalledWith("/connectors");
-  });
-
-  it("is authorized before it touches the provider at all", async () => {
-    requireExtensionAction.mockRejectedValueOnce(new Error("forbidden"));
-
-    await expect(
-      saveGoogleOAuthConnectionAction(formDataOf({ clientId: "abc" })),
-    ).rejects.toThrow("forbidden");
-    expect(provider.saveSettings).not.toHaveBeenCalled();
-    expect(revalidatePath).not.toHaveBeenCalled();
-  });
-
-  it("returns the status read BACK from the host facade, not the submitted values", async () => {
-    provider = stubProvider({
-      getStatus: vi.fn(async () => ({
-        status: "incomplete" as const,
-        detail: "The connection service (Nango) rejected this instance's API secret key…",
-      })),
-    });
-
-    const result = await saveGoogleOAuthConnectionAction(formDataOf({ clientId: "abc", clientSecret: "s3cret" }));
-
-    expect(provider.getStatus).toHaveBeenCalled();
-    expect(result.status).toBe("incomplete");
-  });
-
-  it("carries no secret and no provider-supplied text on the result", async () => {
-    provider = stubProvider({
-      getStatus: vi.fn(async () => ({
-        status: "incomplete" as const,
-        detail: "classified explanation that stays server-side",
-      })),
-    });
-
-    const result = await saveGoogleOAuthConnectionAction(formDataOf({ clientId: "abc", clientSecret: "s3cret" }));
-
-    // The whole serialized result is exactly one enum field.
-    expect(Object.keys(result)).toEqual(["status"]);
-    const serialized = JSON.stringify(result);
-    expect(serialized).not.toContain("s3cret");
-    expect(serialized).not.toContain("classified explanation");
-  });
-
-  it("does not turn a landed save into a failure when the status read-back throws", async () => {
-    provider = stubProvider({
-      getStatus: vi.fn(async () => {
-        throw new Error("nango unreachable: connect ECONNREFUSED 127.0.0.1:3003");
-      }),
-    });
-
-    const result = await saveGoogleOAuthConnectionAction(formDataOf({ clientId: "abc" }));
-
-    expect(result.status).toBeUndefined();
-    // The save still refreshed the route — the durable state lives there.
-    expect(revalidatePath).toHaveBeenCalledWith(SETUP_PATH);
-    // Leak rail: the read-back log records a CLOSED shape, never the error's
-    // own text (a connection-service message can echo back what was sent).
-    const logged = JSON.stringify(consoleError.mock.calls);
-    expect(logged).toContain("read-back failed");
-    expect(logged).not.toContain("ECONNREFUSED");
-    expect(logged).not.toContain("nango unreachable");
-  });
-});
 
 describe("saveGoogleOAuthConnectionAction — revalidated path matches the published route", () => {
   const actionsSrc = readFileSync(fileURLToPath(new URL("../actions.ts", import.meta.url)), "utf8");
@@ -249,5 +56,374 @@ describe("saveGoogleOAuthConnectionAction — revalidated path matches the publi
       declared,
       "SETUP_PATH in actions.ts must equal settingsHref in index.ts — a route rename left a revalidate pointing at a path that no longer exists",
     ).toBe(settingsHref);
+  });
+});
+
+const A = { clientId: "a", clientSecret: "first" };
+const B = { clientId: "b", clientSecret: "second" };
+const key = "google_oauth";
+const sync = "google_oauth_nango_sync";
+const rows = new Map<string, unknown>();
+const config = {
+  read: (id: string, fallback: unknown) => rows.has(id) ? rows.get(id) : fallback,
+  write: vi.fn((id: string, value: unknown) => { rows.set(id, value); }),
+  delete: vi.fn((id: string) => rows.delete(id)),
+};
+let held: Partial<typeof A> | null;
+let active: boolean;
+let delay: boolean;
+const requests: Array<() => void> = [];
+const service = {
+  providerConfigKeys: { googleOAuth: "google" },
+  getNangoOAuthCallbackUrl: (): string | Promise<string> => "https://example.org/callback",
+  getPrimarySavedNangoConnection: (): null | Promise<null> => null,
+  getNangoOAuth2IntegrationCredentials: vi.fn(async () => held),
+  ensureNangoIntegration: vi.fn(({ credentials }: { credentials: { client_id: string; client_secret: string } }) =>
+    new Promise<object | null>((resolve) => {
+      const land = () => {
+        held = { clientId: credentials.client_id, clientSecret: credentials.client_secret };
+        resolve({});
+      };
+      if (delay) requests.push(land);
+      else land();
+    })),
+};
+const ctx = {
+  runtime: { publicBaseUrl: () => undefined },
+  capabilities: {
+    registerProvider: () => {},
+    resolveProviders: (id: string) => {
+      if (id === "@cinatra-ai/host:connector-config") return [{ impl: config }];
+      return active && id === "nango-system" ? [{ impl: service }] : [];
+    },
+  },
+} as unknown as ExtensionHostContext;
+
+const save = (fields: Record<string, string>) => saveGoogleOAuthConnectionAction(formDataOf(fields));
+async function page() {
+  const tree = await setupPage({ ctx, packageId: "", slug: "", searchParams: {} });
+  return tree.props.children.props.children[1].props.children.props;
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  rows.clear();
+  requests.length = 0;
+  active = true;
+  delay = false;
+  held = null;
+  register(ctx);
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+it("stores the trimmed pair before copying and refreshes both routes", async () => {
+  rows.set(key, A);
+  service.ensureNangoIntegration.mockImplementationOnce(async ({ credentials }) => {
+    expect(rows.get(key)).toMatchObject(B);
+    held = { clientId: credentials.client_id, clientSecret: credentials.client_secret };
+    return {};
+  });
+  expect(await save({ clientId: " b ", clientSecret: " second " })).toEqual({ status: "connected" });
+  expect(held).toEqual(B);
+  expect(rows.has(sync)).toBe(false);
+  expect(revalidatePath).toHaveBeenCalledWith(SETUP_PATH);
+  expect(revalidatePath).toHaveBeenCalledWith("/connectors");
+});
+
+it.each([" ", " a "])("retries %j without rewriting the client", async (clientId) => {
+  rows.set(key, A);
+  expect(await save({ clientId, clientSecret: " " })).toEqual({ status: "connected" });
+  expect(rows.get(key)).toBe(A);
+  expect(config.write).not.toHaveBeenCalledWith(key, expect.anything());
+  expect(held).toEqual(A);
+});
+
+it.each([
+  ["", "", null, "both-required"],
+  ["a", " ", { clientId: "a" }, "both-required"],
+  ["b", "", A, "id-mismatch"],
+  ["b", "", { clientId: "a" }, "id-mismatch"],
+  [" ", "secret", A, "both-required"],
+])("refuses %j / %j against %j before writing", async (clientId, clientSecret, stored, refusal) => {
+  rows.set(key, stored);
+  expect(await save({ clientId, clientSecret })).toEqual({ refusal });
+  expect(config.write).not.toHaveBeenCalled();
+  expect(config.delete).not.toHaveBeenCalled();
+  expect(service.ensureNangoIntegration).not.toHaveBeenCalled();
+  expect(service.getNangoOAuth2IntegrationCredentials).not.toHaveBeenCalled();
+  expect(revalidatePath).not.toHaveBeenCalled();
+});
+
+it("checks manage before saving", async () => {
+  requireExtensionAction.mockRejectedValueOnce(new Error("forbidden"));
+  await expect(save(A)).rejects.toThrow("forbidden");
+  expect(config.write).not.toHaveBeenCalled();
+  expect(revalidatePath).not.toHaveBeenCalled();
+});
+
+it("masks a store error and skips refresh", async () => {
+  config.write.mockImplementationOnce(() => { throw Object.assign(new Error("private"), { name: "private" }); });
+  await expect(save(A)).rejects.toThrow("Unable to save the Google OAuth connection.");
+  expect(console.error).toHaveBeenCalledWith(expect.any(String), { threw: "error" });
+  expect(revalidatePath).not.toHaveBeenCalled();
+});
+
+it("allows the next save after a store write throws", async () => {
+  config.write.mockImplementationOnce(() => { throw new Error("write failed"); });
+  await expect(save(A)).rejects.toThrow("Unable to save the Google OAuth connection.");
+  expect(await save(B)).toEqual({ status: "connected" });
+  expect(rows.get(key)).toMatchObject(B);
+  expect(held).toEqual(B);
+});
+
+it("keeps a landed save successful when one refresh fails", async () => {
+  revalidatePath.mockImplementationOnce(() => { throw new Error("refresh"); });
+  expect(await save(A)).toEqual({ status: "connected" });
+  expect(revalidatePath).toHaveBeenCalledWith("/connectors");
+});
+
+it("stores the typed pair while the service is inactive", async () => {
+  active = false;
+  expect(await save(A)).toEqual({ status: "incomplete" });
+  expect(rows.get(key)).toMatchObject(A);
+  expect(rows.get(sync)).toMatchObject({ status: "failed", code: "service-not-active" });
+});
+
+it("preserves both pairs when a blank retry fails", async () => {
+  rows.set(key, A);
+  held = B;
+  service.ensureNangoIntegration.mockRejectedValueOnce(new Error("copy failed"));
+  expect(await save({ clientId: "", clientSecret: "" })).toEqual({ status: "incomplete" });
+  expect(rows.get(key)).toBe(A);
+  expect(held).toEqual(B);
+});
+
+it.each([
+  [null, "service-not-configured"],
+  [{}, "mirror-not-confirmed"],
+] as const)("keeps the typed pair when the copy returns %j and the service still holds A", async (outcome, code) => {
+  held = A;
+  service.ensureNangoIntegration.mockResolvedValueOnce(outcome);
+  expect(await save(B)).toEqual({ status: "incomplete" });
+  expect(rows.get(key)).toMatchObject(B);
+  expect(rows.get(sync)).toMatchObject({ status: "failed", code });
+});
+
+it("reports only a classified cause when the copy fails", async () => {
+  held = A;
+  service.ensureNangoIntegration.mockRejectedValueOnce(Object.assign(new Error("private"), {
+    name: "private", response: { status: 401 },
+  }));
+  expect(await save(B)).toEqual({ status: "incomplete" });
+  expect(rows.get(key)).toMatchObject(B);
+  expect(held).toEqual(A);
+  expect(rows.get(sync)).toEqual({ status: "failed", code: "secret-key-rejected", at: expect.any(String) });
+  expect(console.warn).toHaveBeenCalledWith("[google-oauth-connector] the Google OAuth client was saved locally, but the connection-service (Nango) sync did not complete: code=secret-key-rejected httpStatus=401 errorClass=other");
+  const props = await page();
+  expect(props.status.detail).toContain("rejected this instance's API secret key");
+  expect(JSON.stringify(props)).not.toContain("private");
+});
+
+it.each([
+  [null, "not_connected"],
+  [{ clientId: "a" }, "incomplete"],
+  [{ clientSecret: "first" }, "incomplete"],
+  [{ ...A, clientSecret: " " }, "incomplete"],
+])("uses only the store for incomplete input %j", async (stored, status) => {
+  rows.set(key, stored);
+  held = B;
+  expect((await page()).status.status).toBe(status);
+  expect(service.getNangoOAuth2IntegrationCredentials).not.toHaveBeenCalled();
+});
+
+it("confirms an exact match despite a previous failure", async () => {
+  rows.set(key, A);
+  rows.set(sync, { status: "failed", code: "unknown", at: "before" });
+  held = A;
+  expect((await page()).status.status).toBe("connected");
+});
+
+it.each([B, null, { clientId: "a" }, { ...A, clientSecret: "wrong" }])("cannot confirm %j", async (copy) => {
+  rows.set(key, A);
+  held = copy;
+  const props = await page();
+  expect(props.administration).toEqual({ clientId: "a", clientSecretSet: true });
+  expect(props.status.status).toBe("incomplete");
+  expect(props.status.detail).toContain("cannot be confirmed");
+});
+
+it("shows incomplete while the service is inactive", async () => {
+  active = false;
+  rows.set(key, A);
+  expect((await page()).status).toMatchObject({ status: "incomplete", detail: expect.stringContaining("not active") });
+});
+
+it("shows incomplete after another process overwrites the service, until retry", async () => {
+  await save(A);
+  held = B;
+  expect((await page()).status.status).toBe("incomplete");
+  await save({});
+  expect(held).toEqual(A);
+  expect((await page()).status.status).toBe("connected");
+});
+
+it("hides the reason a service read threw", async () => {
+  rows.set(key, A);
+  service.getNangoOAuth2IntegrationCredentials.mockRejectedValueOnce(new Error("private"));
+  const props = await page();
+  expect(props.status.status).toBe("incomplete");
+  expect(props.status.detail).toContain("could not be read");
+  expect(JSON.stringify(props)).not.toContain("private");
+});
+
+const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+const never = () => new Promise<never>(() => {});
+it.each(["getPrimarySavedNangoConnection", "getNangoOAuthCallbackUrl"] as const)(
+  "renders the setup page after ten seconds of silence from %s", async (read) => {
+    vi.useFakeTimers();
+    rows.set(key, A);
+    vi.spyOn(service, read).mockImplementationOnce(never);
+    const done = vi.fn();
+    void page().then(done);
+    await tick(9999);
+    expect(done).not.toHaveBeenCalled();
+    await tick(1);
+    expect(done).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("continues saving after ten seconds without a callback URL", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(service, "getNangoOAuthCallbackUrl").mockImplementationOnce(never);
+  const done = vi.fn();
+  void save(A).then(done);
+  await tick(9999);
+  expect(rows.has(key)).toBe(false);
+  await tick(1);
+  expect(rows.get(key)).toMatchObject(A);
+  expect(held).toEqual(A);
+  expect(done).toHaveBeenCalledWith({ status: "connected" });
+});
+
+it.each(["page", "save", "read-back"])("bounds a silent %s read at ten seconds", async (path) => {
+  vi.useFakeTimers();
+  rows.set(key, A);
+  service.getNangoOAuth2IntegrationCredentials.mockImplementationOnce(never);
+  const done = vi.fn();
+  const result = path === "page" ? page().then(props => props.status) : save(path === "save" ? B : {});
+  void result.then(done);
+  await tick(9999);
+  expect(done).not.toHaveBeenCalled();
+  await tick(1);
+  expect(done).toHaveBeenCalledWith(expect.objectContaining({ status: "incomplete" }));
+  if (path !== "page") expect(rows.get(sync)).toMatchObject({ code: "unreachable" });
+});
+
+describe("uncancellable copies", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    delay = true;
+  });
+
+  async function release(index: number) {
+    expect(requests[index]).toBeTypeOf("function");
+    requests[index]();
+    await tick();
+  }
+
+  async function timeoutA() {
+    const done = vi.fn();
+    void save(A).then(done);
+    await tick(29999);
+    expect(done).not.toHaveBeenCalled();
+    await tick(1);
+    expect(done).toHaveBeenCalledWith({ status: "incomplete" });
+    expect(rows.get(sync)).toMatchObject({ code: "unreachable" });
+  }
+
+  it("makes B wait while A is being copied", async () => {
+    const a = save(A);
+    await tick();
+    const b = save(B);
+    await tick();
+    expect(requests).toHaveLength(1);
+    expect(rows.get(key)).toMatchObject(A);
+    await release(0);
+    await release(1);
+    await Promise.all([a, b]);
+    expect(held).toEqual(B);
+  });
+
+  it("lets B start after thirty seconds without an answer", async () => {
+    await timeoutA();
+    const b = save(B);
+    await tick();
+    await release(1);
+    await b;
+    expect(held).toEqual(B);
+  });
+
+  it("finishes two queued saves in order after the first copy times out", async () => {
+    const C = { clientId: "c", clientSecret: "third" };
+    const a = save(A);
+    await tick();
+    const finished = vi.fn();
+    void save(B).then(result => finished("b", result));
+    void save(C).then(result => finished("c", result));
+    await tick(29999);
+    expect(requests).toHaveLength(1);
+    await tick(1);
+    expect(await a).toEqual({ status: "incomplete" });
+    expect(requests).toHaveLength(2);
+    expect(rows.get(key)).toMatchObject(B);
+    await release(1);
+    expect(finished.mock.calls).toEqual([["b", { status: "connected" }]]);
+    expect(held).toEqual(B);
+    expect(rows.get(key)).toMatchObject(C);
+    await release(2);
+    expect(finished).toHaveBeenNthCalledWith(2, "c", { status: "connected" });
+    expect(held).toEqual(C);
+  });
+
+  it("includes the read-back in the thirty second copy limit", async () => {
+    service.getNangoOAuth2IntegrationCredentials.mockImplementationOnce(never);
+    const done = vi.fn();
+    void save(A).then(done);
+    await tick(25000);
+    await release(0);
+    await tick(4999);
+    expect(done).not.toHaveBeenCalled();
+    await tick(1);
+    expect(done).toHaveBeenCalledWith({ status: "incomplete" });
+    expect(rows.get(sync)).toMatchObject({ code: "unreachable" });
+    await tick(5000);
+    expect(requests).toHaveLength(1);
+  });
+
+  it("does not repeat A when it lands late and is still current", async () => {
+    await timeoutA();
+    await release(0);
+    expect(requests).toHaveLength(1);
+    expect(held).toEqual(A);
+  });
+
+  it.each([false, true])("repairs late A with B even if repair times out (%s)", async (late) => {
+    await timeoutA();
+    const b = save(B);
+    await tick();
+    await release(1);
+    await b;
+    await release(0);
+    expect(held).toEqual(A);
+    expect(requests).toHaveLength(3);
+    if (late) await tick(30000);
+    await release(2);
+    expect(held).toEqual(B);
+    expect(requests).toHaveLength(3);
   });
 });
