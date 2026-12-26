@@ -73,17 +73,23 @@ const config = {
 let held: Partial<typeof A> | null;
 let active: boolean;
 let delay: boolean;
-const requests: Array<() => void> = [];
+const outcomes = ["answered", "stored then rejected", "rejected", "silent"] as const;
+type Outcome = typeof outcomes[number];
+const requests: Array<(outcome?: Outcome) => void> = [];
 const service = {
   providerConfigKeys: { googleOAuth: "google" },
   getNangoOAuthCallbackUrl: (): string | Promise<string> => "https://example.org/callback",
-  getPrimarySavedNangoConnection: (): null | Promise<null> => null,
+  getPrimarySavedNangoConnection: (): { email: string; displayName: string } | null | Promise<null> => null,
   getNangoOAuth2IntegrationCredentials: vi.fn(async () => held),
   ensureNangoIntegration: vi.fn(({ credentials }: { credentials: { client_id: string; client_secret: string } }) =>
-    new Promise<object | null>((resolve) => {
-      const land = () => {
-        held = { clientId: credentials.client_id, clientSecret: credentials.client_secret };
-        resolve({});
+    new Promise<object | null>((resolve, reject) => {
+      const land = (outcome: Outcome = "answered") => {
+        if (outcome === "silent") return;
+        if (outcome !== "rejected") {
+          held = { clientId: credentials.client_id, clientSecret: credentials.client_secret };
+        }
+        if (outcome === "answered") resolve({});
+        else reject(Object.assign(new Error("private"), { status: 503 }));
       };
       if (delay) requests.push(land);
       else land();
@@ -243,6 +249,18 @@ it.each([
   expect(service.getNangoOAuth2IntegrationCredentials).not.toHaveBeenCalled();
 });
 
+it.each([
+  [A, "connected", "Connected as Sam."],
+  [{ clientId: A.clientId }, "connected", "Connected as Sam."],
+  [B, "incomplete", "already-connected Google account keeps working"],
+] as const)("shows the saved account with local client %j", async (stored, status, detail) => {
+  const accountEmail = "sam@example.org";
+  vi.spyOn(service, "getPrimarySavedNangoConnection").mockReturnValueOnce({ email: accountEmail, displayName: "Sam" });
+  rows.set(key, stored);
+  held = A;
+  expect((await page()).status).toEqual({ status, accountEmail, detail: expect.stringContaining(detail) });
+});
+
 it("confirms an exact match despite a previous failure", async () => {
   rows.set(key, A);
   rows.set(sync, { status: "failed", code: "unknown", at: "before" });
@@ -356,10 +374,10 @@ describe("uncancellable copies", () => {
     delay = true;
   });
 
-  async function release(index: number) {
+  async function release(index: number, outcome: Outcome = "answered") {
     expect(requests[index]).toBeTypeOf("function");
-    requests[index]();
-    await tick();
+    requests[index](outcome);
+    await tick(outcome === "silent" ? 30000 : 0);
   }
 
   async function timeoutA() {
@@ -371,6 +389,65 @@ describe("uncancellable copies", () => {
     expect(done).toHaveBeenCalledWith({ status: "incomplete" });
     expect(rows.get(sync)).toMatchObject({ code: "unreachable" });
   }
+
+  const cases = outcomes.flatMap(a => outcomes.map(b => ({ a, b })));
+  describe.each(["in time", "late"])("A ends %s", timing => {
+    it.each(cases)("A $a, B $b", async ({ a, b }) => {
+      const late = timing === "late" && a !== "silent";
+      const first = save(A);
+      await tick();
+      if (late) await tick(30000);
+      else await release(0, a);
+      expect(await first).toEqual({ status: !late && a === "answered" ? "connected" : "incomplete" });
+
+      const second = save(B);
+      await tick();
+      await release(1, b);
+      expect(await second).toEqual({ status: b === "answered" ? "connected" : "incomplete" });
+
+      delay = false; // Repairs succeed.
+      if (late) await release(0, a);
+      const stored = (result: Outcome) => result === "answered" || result === "stored then rejected";
+      const hasB = stored(b) || late;
+      expect(held).toEqual(hasB ? B : stored(a) ? A : null);
+      expect(rows.get(key)).toMatchObject(B);
+      expect((await page()).status.status).toBe(hasB ? "connected" : "incomplete");
+      expect(service.ensureNangoIntegration).toHaveBeenCalledTimes(late ? 3 : 2);
+
+      if (!late && a === "answered" && b === "rejected") {
+        expect(await save({})).toEqual({ status: "connected" });
+        expect(held).toEqual(B);
+      }
+    });
+  });
+
+  it("queues a repair when A rejects while B is being copied", async () => {
+    await timeoutA();
+    const b = save(B);
+    await tick();
+    const pending = rows.get(sync);
+    await release(0, "stored then rejected");
+    expect(rows.get(sync)).toBe(pending);
+    expect(requests).toHaveLength(2);
+    await release(1, "rejected");
+    expect(await b).toEqual({ status: "incomplete" });
+    await release(2);
+    expect(held).toEqual(B);
+  });
+
+  it("logs a late rejection once and stops when the failed repair is still current", async () => {
+    await startRepairOfB();
+    await tick(30000);
+    const marker = rows.get(sync);
+    vi.mocked(console.warn).mockClear();
+    await release(2, "rejected");
+    expect(console.warn).toHaveBeenCalledTimes(1);
+    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("code=service-unavailable httpStatus=503"));
+    expect(vi.mocked(console.warn).mock.calls.flat().join(" ")).not.toContain("private");
+    expect(rows.get(sync)).toBe(marker);
+    expect(requests).toHaveLength(3);
+    expect((await page()).status.status).toBe("incomplete");
+  });
 
   it("makes B wait while A is being copied", async () => {
     const a = save(A);
@@ -455,13 +532,13 @@ describe("uncancellable copies", () => {
     expect(requests).toHaveLength(3);
   });
 
-  it("restores C when the timed-out repair of B lands after C", async () => {
+  it.each(["answered", "stored then rejected"] as const)("restores C after a late repair of B (%s)", async outcome => {
     await startRepairOfB();
     await tick(30000);
     delay = false;
     expect(await save(C)).toEqual({ status: "connected" });
     expect(held).toEqual(C);
-    await release(2);
+    await release(2, outcome);
     expect(held).toEqual(C);
   });
 });

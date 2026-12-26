@@ -320,16 +320,23 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
         scopes: GOOGLE_SCOPES,
       },
     });
-    // Only a late write can overwrite a newer pair. A late read has no
-    // side effects and must never replace a newer sync marker.
-    const verified = request.then(async (outcome): Promise<NangoSyncFailureCode | null> => {
-      if (outcome === null) return "service-not-configured";
-      if (expired) {
+    // The service may have stored the client even if the response failed.
+    const verified = request.then(
+      async (outcome): Promise<NangoSyncFailureCode | null> => {
+        if (expired) {
+          landedLate(pair);
+          return null;
+        }
+        if (outcome === null) return "service-not-configured";
+        return matches(pair, await readCredentials(nango)) ? null : "mirror-not-confirmed";
+      },
+      error => {
+        if (!expired) throw error;
         landedLate(pair);
+        logSyncFailure(error, classifyNangoSyncFailure(error));
         return null;
-      }
-      return matches(pair, await readCredentials(nango)) ? null : "mirror-not-confirmed";
-    });
+      },
+    );
     return timed(verified, 30_000, () => { expired = true; });
   }
 

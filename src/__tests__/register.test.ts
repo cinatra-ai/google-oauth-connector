@@ -71,6 +71,19 @@ describe("the server entry", () => {
     },
   );
 
+  // The setup page must keep serving the settings from the last successful activation.
+  it("keeps the first client when a second registration fails", async () => {
+    row = CLIENT;
+    await activate();
+    const first = getGoogleOAuthDeps();
+    failingCapability = "connection-configuration-presence";
+    await expect(activate()).rejects.toThrow("registration failed");
+    expect(getGoogleOAuthDeps()).toBe(first);
+    expect((await getGoogleOAuthDeps().getSetup()).administration).toEqual({
+      clientId: CLIENT.clientId, clientSecretSet: true,
+    });
+  });
+
   // Breaks when activation reads a service that is registered later.
   it("looks nothing up while it registers", async () => {
     await activate();
