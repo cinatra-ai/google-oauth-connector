@@ -147,6 +147,50 @@ describe("the sign-in client", () => {
     expect(reads).toBe(1);
   });
 
+  it.each([
+    ["nothing stored", undefined],
+    ["an empty row", {}],
+    ["a missing secret", { clientId: CLIENT.clientId }],
+    ["a missing ID", { clientSecret: CLIENT.clientSecret }],
+    ["an empty ID", { ...CLIENT, clientId: "" }],
+    ["a blank ID", { ...CLIENT, clientId: " \t" }],
+    ["a blank secret", { ...CLIENT, clientSecret: " \n" }],
+    ["a non-text ID", { ...CLIENT, clientId: 42 }],
+    ["a non-text secret", { ...CLIENT, clientSecret: true }],
+  ])("returns null with no service client and %s", async (_name, stored) => {
+    row = stored;
+    installNango(async () => null);
+    const { signIn } = await activate();
+    expect(await signIn.readClient()).toBeNull();
+  });
+
+  it("rejects when the stored row is null", async () => {
+    row = null;
+    installNango(async () => null);
+    const { signIn } = await activate();
+    await expect(signIn.readClient()).rejects.toThrow(TypeError);
+  });
+
+  const serviceId = { clientId: SERVICE_CLIENT.clientId };
+  const serviceSecret = { clientSecret: SERVICE_CLIENT.clientSecret };
+  const padded = { clientId: " stored-id ", clientSecret: " stored-secret " };
+
+  it.each([
+    ["uses the service ID with the stored secret", serviceId, padded, { ...padded, ...serviceId }],
+    ["uses the stored ID with the service secret", serviceSecret, padded, { ...padded, ...serviceSecret }],
+    ["prefers the service over blank values", SERVICE_CLIENT, { clientId: " ", clientSecret: " " }, SERVICE_CLIENT],
+    ["prefers the service over non-text values", SERVICE_CLIENT, { clientId: 42, clientSecret: true }, SERVICE_CLIENT],
+    ["returns null for a blank fallback ID", serviceSecret, { ...CLIENT, clientId: " " }, null],
+    ["returns null for a blank fallback secret", serviceId, { ...CLIENT, clientSecret: " " }, null],
+    ["returns null for a non-text fallback ID", serviceSecret, { ...CLIENT, clientId: 42 }, null],
+    ["returns null for a non-text fallback secret", serviceId, { ...CLIENT, clientSecret: true }, null],
+  ])("%s", async (_name, service, stored, expected) => {
+    row = stored;
+    installNango(async () => service);
+    const { signIn } = await activate();
+    expect(await signIn.readClient()).toStrictEqual(expected);
+  });
+
   it("uses the stored client until nango-system registers", async () => {
     row = CLIENT;
     const { signIn } = await activate();

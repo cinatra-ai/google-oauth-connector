@@ -22,7 +22,9 @@ export function register(ctx: ExtensionHostContext): void {
       signInId: "google",
       readClient: async () => {
         const { clientId, clientSecret } = await client.getSettings();
-        return clientId && clientSecret ? { clientId, clientSecret } : null;
+        if (typeof clientId !== "string" || !clientId.trim()) return null;
+        if (typeof clientSecret !== "string" || !clientSecret.trim()) return null;
+        return { clientId, clientSecret };
       },
     } satisfies SignInClientProvider,
   });
