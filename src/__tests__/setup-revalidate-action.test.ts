@@ -61,6 +61,7 @@ describe("saveGoogleOAuthConnectionAction — revalidated path matches the publi
 
 const A = { clientId: "a", clientSecret: "first" };
 const B = { clientId: "b", clientSecret: "second" };
+const C = { clientId: "c", clientSecret: "third" };
 const key = "google_oauth";
 const sync = "google_oauth_nango_sync";
 const rows = new Map<string, unknown>();
@@ -162,6 +163,7 @@ it.each([
 it("checks manage before saving", async () => {
   requireExtensionAction.mockRejectedValueOnce(new Error("forbidden"));
   await expect(save(A)).rejects.toThrow("forbidden");
+  expect(requireExtensionAction).toHaveBeenCalledWith("@cinatra-ai/google-oauth-connector", "manage");
   expect(config.write).not.toHaveBeenCalled();
   expect(revalidatePath).not.toHaveBeenCalled();
 });
@@ -281,6 +283,30 @@ it("hides the reason a service read threw", async () => {
   expect(JSON.stringify(props)).not.toContain("private");
 });
 
+it.each(["mismatch", "unreadable"])("treats a failed marker read as absent on %s", async (state) => {
+  rows.set(key, A);
+  held = B;
+  if (state === "unreadable") {
+    service.getNangoOAuth2IntegrationCredentials.mockRejectedValueOnce(new Error()).mockRejectedValueOnce(new Error());
+  }
+  const absent = await page();
+  expect(absent.status.status).toBe("incomplete");
+  const read = config.read;
+  vi.spyOn(config, "read").mockImplementation((id, fallback) => {
+    if (id === sync) throw Object.assign(new Error("private"), { name: "private" });
+    return read(id, fallback);
+  });
+  await expect(page()).resolves.toEqual(absent);
+  expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("code=unknown errorClass=other"));
+  expect(vi.mocked(console.warn).mock.calls.flat().join(" ")).not.toContain("private");
+  expect(console.error).not.toHaveBeenCalled();
+});
+
+it("propagates a failed stored client read", async () => {
+  vi.spyOn(config, "read").mockImplementation(() => { throw new Error("store unavailable"); });
+  await expect(page()).rejects.toThrow("store unavailable");
+});
+
 const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
 const never = () => new Promise<never>(() => {});
 it.each(["getPrimarySavedNangoConnection", "getNangoOAuthCallbackUrl"] as const)(
@@ -369,7 +395,6 @@ describe("uncancellable copies", () => {
   });
 
   it("finishes two queued saves in order after the first copy times out", async () => {
-    const C = { clientId: "c", clientSecret: "third" };
     const a = save(A);
     await tick();
     const finished = vi.fn();
@@ -412,7 +437,7 @@ describe("uncancellable copies", () => {
     expect(held).toEqual(A);
   });
 
-  it.each([false, true])("repairs late A with B even if repair times out (%s)", async (late) => {
+  async function startRepairOfB() {
     await timeoutA();
     const b = save(B);
     await tick();
@@ -421,9 +446,22 @@ describe("uncancellable copies", () => {
     await release(0);
     expect(held).toEqual(A);
     expect(requests).toHaveLength(3);
-    if (late) await tick(30000);
+  }
+
+  it("repairs late A with B", async () => {
+    await startRepairOfB();
     await release(2);
     expect(held).toEqual(B);
     expect(requests).toHaveLength(3);
+  });
+
+  it("restores C when the timed-out repair of B lands after C", async () => {
+    await startRepairOfB();
+    await tick(30000);
+    delay = false;
+    expect(await save(C)).toEqual({ status: "connected" });
+    expect(held).toEqual(C);
+    await release(2);
+    expect(held).toEqual(C);
   });
 });

@@ -14,8 +14,6 @@ import { readStoredClient } from "./lib/stored-client";
 const PACKAGE_NAME = "@cinatra-ai/google-oauth-connector";
 
 export function register(ctx: ExtensionHostContext): void {
-  registerGoogleOAuthConnector(createGoogleOAuthClient(ctx));
-
   // The client of "Sign in with Google". The stored redirect address is the one
   // of the connection service, not of the sign-in, so it is not passed on.
   ctx.capabilities.registerProvider("sign-in-client", {
@@ -37,4 +35,6 @@ export function register(ctx: ExtensionHostContext): void {
       },
     },
   });
+
+  registerGoogleOAuthConnector(createGoogleOAuthClient(ctx));
 }

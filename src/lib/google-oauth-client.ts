@@ -234,6 +234,15 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
     }
   }
 
+  function readMarker() {
+    try {
+      return configuration(ctx).read<SyncMarker | null>(SYNC_MARKER_KEY, null);
+    } catch (error) {
+      logSyncFailure(error, "unknown");
+      return null;
+    }
+  }
+
   async function getSetup() {
     const settings = readSettings(ctx);
     const pair = readStoredClient(ctx, settings);
@@ -258,7 +267,7 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
     function status(): GoogleOAuthStatus {
       if (pair && !nango) return incomplete(describeNangoSyncFailure("service-not-active"));
       if (verification && verification !== "match") {
-        const last = configuration(ctx).read<SyncMarker | null>(SYNC_MARKER_KEY, null);
+        const last = readMarker();
         if (last?.status === "pending") return incomplete(COPY_PENDING_DETAIL);
         if (!last && verification === "unreadable") return incomplete(SERVICE_UNREADABLE_DETAIL);
         return incomplete(describeNangoSyncFailure(last?.code ?? "mirror-not-confirmed", {

@@ -2,14 +2,16 @@
 // memory.
 
 import { readFileSync } from "node:fs";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionHostContext, SignInClientProvider } from "@cinatra-ai/sdk-extensions";
+import { getGoogleOAuthDeps } from "../deps";
 
 const PACKAGE_NAME = "@cinatra-ai/google-oauth-connector";
 const CLIENT = { clientId: "ID_SENTINEL", clientSecret: "SECRET_SENTINEL" };
 
 let row: unknown;
 let readFails: boolean;
+let failingCapability: string | undefined;
 let lookups: string[];
 let providers: Map<string, { packageName: string; impl: unknown }>;
 let ctx: ExtensionHostContext;
@@ -17,6 +19,7 @@ let ctx: ExtensionHostContext;
 beforeEach(() => {
   row = undefined;
   readFails = false;
+  failingCapability = undefined;
   lookups = [];
   const config = {
     read: (id: string, fallback: unknown) => {
@@ -32,6 +35,7 @@ beforeEach(() => {
         return [providers.get(id)].filter(Boolean);
       },
       registerProvider: (id: string, provider: { packageName: string; impl: unknown }) => {
+        if (id === failingCapability) throw new Error("registration failed");
         providers.set(id, provider);
       },
     },
@@ -54,6 +58,19 @@ async function activate() {
 }
 
 describe("the server entry", () => {
+  it.each(["sign-in-client", "connection-configuration-presence"])(
+    "stays inactive when registering %s fails", async (capability) => {
+      vi.stubGlobal(Symbol.for("@cinatra-ai/google-oauth-connector:deps/v1"), undefined);
+      try {
+        failingCapability = capability;
+        await expect(activate()).rejects.toThrow("registration failed");
+        expect(getGoogleOAuthDeps).toThrow("not active");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   // Breaks when activation reads a service that is registered later.
   it("looks nothing up while it registers", async () => {
     await activate();
