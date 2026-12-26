@@ -161,7 +161,7 @@ export function createGoogleOAuthClient(ctx: Pick<ExtensionHostContext, "capabil
 
   async function getGoogleOAuthStatus() {
     const { settings, marker, nangoIsStale } = await resolveGoogleOAuthSettings();
-    const savedConnection = getPrimarySavedNangoConnection("googleOAuth");
+    const savedConnection = getPrimarySavedNangoConnection("googleOAuth", { scope: "app" });
 
     if (marker && nangoIsStale) {
       return {

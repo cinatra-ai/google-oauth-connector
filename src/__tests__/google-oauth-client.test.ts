@@ -33,6 +33,8 @@ function socketError(code: string): Error {
 type NangoStubOptions = {
   integrationCredentials?: { clientId?: string; clientSecret?: string } | null;
   savedConnection?: { email: string; displayName?: string } | null;
+  /** A person's own connection: only a read that does not ask for the installation-wide one gets it. */
+  ownConnection?: { email: string };
 };
 
 function installNangoStub(options: NangoStubOptions = {}) {
@@ -43,7 +45,8 @@ function installNangoStub(options: NangoStubOptions = {}) {
     providerConfigKeys: { googleOAuth: "cinatra-google-oauth" },
     getNangoOAuthCallbackUrl: () => "https://api.nango.dev/oauth/callback",
     getNangoOAuth2IntegrationCredentials: async () => options.integrationCredentials ?? null,
-    getPrimarySavedNangoConnection: () => options.savedConnection ?? null,
+    getPrimarySavedNangoConnection: (_key?: string, read?: { scope?: string }) =>
+      (read?.scope === "app" ? null : options.ownConnection) ?? options.savedConnection ?? null,
   };
   nango = service;
   return { service };
@@ -180,6 +183,18 @@ describe("client.getStatus degraded reporting", () => {
 
     const status = await client.getStatus();
     expect(status.status).toBe("connected");
+    expect(status.detail).toBe("Google OAuth is configured for Cinatra.");
+  });
+
+  // red-first-pin: does not report a person's own connection as the connected account
+  it("does not report a person's own connection as the connected account", async () => {
+    installNangoStub({
+      integrationCredentials: { clientId: "typed-id", clientSecret: "typed-secret" },
+      ownConnection: { email: "person@example.test" },
+    });
+
+    const status = await client.getStatus();
+    expect(status.accountEmail).toBeUndefined();
     expect(status.detail).toBe("Google OAuth is configured for Cinatra.");
   });
 
