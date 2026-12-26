@@ -22,22 +22,17 @@ export function configuration(ctx: Context): HostConnectorConfigService {
   return provider.impl as HostConnectorConfigService;
 }
 
-// Partial values are useful for displaying the form and identifying a stale ID.
-export function readSettings(ctx: Context) {
-  const row = configuration(ctx).read<Record<string, unknown> | null>(SETTINGS_KEY, null);
-  return {
-    clientId: isFilled(row?.clientId) ? row.clientId : undefined,
-    clientSecret: isFilled(row?.clientSecret) ? row.clientSecret : undefined,
-    redirectUri: isFilled(row?.redirectUri) ? row.redirectUri : undefined,
-  };
-}
-
 /**
  * The stored client, or null when the id or the secret is missing, blank or not
  * text. Throws when the row cannot be read. The host looks the row up on every
  * call; nothing is kept here.
  */
-export function readStoredClient(ctx: Context, settings = readSettings(ctx)): StoredClient | null {
-  const { clientId, clientSecret } = settings;
-  return clientId && clientSecret ? { clientId, clientSecret } : null;
+export function readStoredClient(ctx: Context): StoredClient | null {
+  const row = configuration(ctx).read<Partial<Record<string, unknown>> | null>(
+    SETTINGS_KEY,
+    null,
+  );
+  const clientId = row?.clientId;
+  const clientSecret = row?.clientSecret;
+  return isFilled(clientId) && isFilled(clientSecret) ? { clientId, clientSecret } : null;
 }

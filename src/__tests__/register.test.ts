@@ -79,9 +79,7 @@ describe("the server entry", () => {
     failingCapability = "connection-configuration-presence";
     await expect(activate()).rejects.toThrow("registration failed");
     expect(getGoogleOAuthDeps()).toBe(first);
-    expect((await getGoogleOAuthDeps().getSetup()).administration).toEqual({
-      clientId: CLIENT.clientId, clientSecretSet: true,
-    });
+    expect(await getGoogleOAuthDeps().getSettings()).toMatchObject(CLIENT);
   });
 
   // Breaks when activation reads a service that is registered later.

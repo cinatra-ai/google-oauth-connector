@@ -1,5 +1,7 @@
 // Dispatch-route entry for the Google OAuth connector setup page.
 //
+// The setup page and save action share the client installed by register(ctx).
+//
 // Per the extended connector setup-page spec (design/specs/app-connectors.html
 // §II — tabbed setup page; config how-to in a Help tab always last), this
 // connector holds ONE shared, admin-level OAuth-client configuration — no
@@ -26,13 +28,26 @@ type ConnectorSetupPageProps = {
 };
 
 export default async function GoogleOAuthConnectorSetupPage({ ctx }: ConnectorSetupPageProps) {
-  const { administration, status, nangoCallbackUri } = await getGoogleOAuthDeps().getSetup();
+  const facade = getGoogleOAuthDeps();
+
+  const [settings, status] = await Promise.all([facade.getSettings(), facade.getStatus()]);
+  const nangoCallbackUri = facade.getOAuthCallbackUrl();
   // App base URL comes from the host through the ambient `ctx.runtime` port —
   // extension code must not read `process.env` directly (host/extension
   // boundary). The host resolves its auth base URL behind this port; the
   // localhost fallback mirrors the host's own dev default.
   const appBaseUrl = ctx.runtime.publicBaseUrl() ?? "http://localhost:3000";
   const betterAuthCallbackUri = `${appBaseUrl}/api/auth/callback/google`;
+
+  // The OAuth client SECRET is write-only: never send it to the client. The form
+  // renders the secret field empty + a "saved" indicator; saving a blank secret
+  // KEEPS the stored value (saveGoogleOAuthSettings merges `input.clientSecret?.trim()
+  // || current.clientSecret`). The clientId is not secret (it appears in the OAuth
+  // authorization URL the browser already sees), so it is pre-filled.
+  const administration = {
+    clientId: settings.clientId,
+    clientSecretSet: Boolean(settings.clientSecret),
+  };
 
   return (
     <ConnectorSetupPage
