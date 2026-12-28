@@ -60,6 +60,9 @@
     "sdkAbiRange": "^2",
     "serverEntry": "./register",
     "requestedHostPorts": ["capabilities"],
+    "secretSettingsFields": {
+      "google_oauth": ["clientSecret"]
+    },
     "dependencies": [],
     "consumes": [],
     "mcpPrimitivePrefixes": ["google_oauth_"],
